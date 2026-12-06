@@ -1,0 +1,5 @@
+/* Vue 挂载宿主：让 #app 在布局中“消失”，使 .panel / .pill 仍像原页面一样
+   直接成为 body 的子元素，保证原有 height:100%、flex 居中、滚动容器等规则不变。 */
+#app {
+  display: contents;
+}

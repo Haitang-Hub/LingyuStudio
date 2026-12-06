@@ -1,0 +1,20 @@
+{
+  "name": "@lingyu/engine",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@lingyu/shared": "workspace:*",
+    "fflate": "^0.8.2",
+    "pdfjs-dist": "^4.10.38",
+    "@tauri-apps/api": "catalog:"
+  },
+  "devDependencies": {
+    "typescript": "catalog:"
+  }
+}

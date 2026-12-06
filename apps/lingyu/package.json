@@ -1,0 +1,35 @@
+{
+  "name": "@lingyu/lingyu",
+  "productName": "灵屿工作室",
+  "version": "0.1.0",
+  "description": "灵屿：本地文档工作台 + 灵动岛敏感信息屏蔽",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.23.0",
+  "scripts": {
+    "dev:web": "vite",
+    "build:web": "vite build",
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "tauri": "tauri",
+    "typecheck": "vue-tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@lingyu/engine": "workspace:*",
+    "@lingyu/mask-core": "workspace:*",
+    "@lingyu/shared": "workspace:*",
+    "@tauri-apps/api": "catalog:",
+    "@tauri-apps/plugin-dialog": "catalog:",
+    "@tauri-apps/plugin-updater": "^2.0.0",
+    "lucide-vue-next": "^0.577.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "catalog:",
+    "@types/node": "catalog:",
+    "@vitejs/plugin-vue": "catalog:",
+    "typescript": "catalog:",
+    "vite": "catalog:",
+    "vue": "catalog:",
+    "vue-tsc": "^3.0.0"
+  }
+}

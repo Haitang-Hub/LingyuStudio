@@ -1,0 +1,14 @@
+node_modules/
+
+# 会话与工具产物
+.workbuddy/
+.zcode/
+
+# 构建产物
+dist/
+apps/lingyu/dist/
+apps/lingyu/src-tauri/target/
+apps/lingyu/src-tauri/gen/schemas/
+
+*.log
+.DS_Store

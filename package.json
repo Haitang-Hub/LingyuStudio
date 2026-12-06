@@ -1,0 +1,16 @@
+{
+  "name": "lingyu-workspace",
+  "productName": "灵屿工作室",
+  "version": "0.1.0",
+  "description": "灵屿工作室：本地文档工作台 + 灵动岛敏感信息屏蔽（Tauri 2 + Vue 3）",
+  "private": true,
+  "author": "Haitang-Hub",
+  "license": "MIT",
+  "packageManager": "pnpm@12.23.0",
+  "scripts": {
+    "dev": "pnpm --filter @lingyu/lingyu tauri dev",
+    "build": "pnpm --filter @lingyu/lingyu tauri build",
+    "dev:web": "pnpm --filter @lingyu/lingyu dev:web",
+    "typecheck": "pnpm --dir apps/lingyu exec vue-tsc -p tsconfig.json --noEmit && pnpm --dir packages/mask-core exec tsc -p tsconfig.json --noEmit && pnpm --dir packages/engine exec tsc -p tsconfig.json --noEmit && pnpm --dir packages/shared exec tsc -p tsconfig.json --noEmit"
+  }
+}
