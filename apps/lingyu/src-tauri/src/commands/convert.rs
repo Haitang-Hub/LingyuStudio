@@ -163,6 +163,12 @@ fn convert_job(app: &tauri::AppHandle, job: &Path, job_out: &Path, final_out: Pa
             .arg(&script)
             .arg(job)
             .arg(job_out);
+        // 不隐藏窗口会在转换时弹出黑色控制台（用户会误以为程序出错）
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
         // 失败时把脚本 stderr 透传出去，界面才能提示真实原因而不是笼统的「转换失败」
         match run_capture_with_timeout(&mut cmd, Duration::from_secs(120)) {
             Ok((true, _)) if job_out.exists() => {

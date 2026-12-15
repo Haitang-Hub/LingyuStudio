@@ -52,6 +52,15 @@ export interface DocPage {
   textItems?: DocTextItem[]
 }
 
+/** Word 原文按段落对齐与字号识别出的标题，作为目录与阅读排版的可靠依据 */
+export interface DocHeadingHint {
+  text: string
+  /** 原段落是否居中 */
+  center: boolean
+  /** 字号（磅） */
+  size: number
+}
+
 /** 文档目录条目；pageIndex 为 0 基页序号，top 为页面内 0-1 相对位置 */
 export interface DocOutlineItem {
   id: string
@@ -72,9 +81,16 @@ export interface DocIR {
   pages?: DocPage[]
   /** 识别出的文档目录（PDF 书签或标题推断） */
   outline?: DocOutlineItem[]
+  /** Word 原文标题提示：原文居中 / 大字号段落，用于精确目录与阅读排版 */
+  headingHints?: DocHeadingHint[]
   createdAt: string
   updatedAt: string
   sourcePath?: string
+  /**
+   * 可读取的 OOXML 副本路径。仅老式 .doc 需要：源文件是 OLE2，解析与 docx 编辑
+   * 都要用 Word COM 转出的临时 .docx；sourcePath 仍指向原始 .doc，保证下载原文件不丢格式。
+   */
+  renderPath?: string
 }
 
 export const emptyDoc = (id: string, name: string, format = 'txt'): DocIR => ({
@@ -125,6 +141,8 @@ export const CMD = {
   FILE_WRITE_BYTES: 'file_write_bytes',
   /** 按指定编码写文本 */
   FILE_WRITE_TEXT: 'file_write_text',
+  /** 内存字节落到临时目录并返回路径（拖入的 .doc 无路径，转换器只认文件） */
+  FILE_WRITE_TEMP: 'file_write_temp',
   FILE_STAT: 'file_stat',
   FILE_EXISTS: 'file_exists',
   FILE_DELETE_TRASH: 'file_delete_trash',
@@ -174,6 +192,11 @@ export const CMD = {
   SCREEN_CAPTURE: 'screen_capture',
   /** 内置区域截图：显示全屏选区层，用户拖拽框选 */
   SCREEN_REGION_START: 'start_region_snip',
+
+  /** OpenAI-compatible 模型调用（Rust 侧经系统 curl 发起，WebView 不改 CSP） */
+  AI_CHAT: 'ai_chat',
+  /** 拉取模型列表（同时作为连通性测试） */
+  AI_MODELS: 'ai_models',
 
   /** 系统操作 */
   APP_OPEN_PATH: 'app_open_path',
@@ -284,6 +307,76 @@ export interface IndexScanResult {
 export interface ClipboardCodePayload {
   count: number
   preview: string
+}
+
+/** AI 命令返回：body 为模型原始 JSON 文本（HTTP 2xx 时） */
+export interface AiChatResult {
+  ok: boolean
+  body: string
+  error: string
+  status: number
+}
+
+/** 模型列表返回（Rust 侧解析 /models 响应，只回传 id 字符串） */
+export interface AiModelsResult {
+  ok: boolean
+  models: string[]
+  error: string
+  status: number
+}
+
+/** 模型配置（存 settings.ai；apiKey 由调用方仅传 Rust，不进日志） */
+export interface AiModelConfig {
+  baseUrl: string
+  apiKey: string
+  model: string
+  temperature: number
+  /** 用户手动新增的模型名，叠加在拉取列表之后 */
+  customModels?: string[]
+  /** 用户从列表中移除的模型名，重新拉取或重开弹窗时保持隐藏 */
+  hiddenModels?: string[]
+}
+
+export const DEFAULT_AI_MODEL: AiModelConfig = {
+  baseUrl: 'https://api.deepseek.com',
+  apiKey: '',
+  model: 'deepseek-chat',
+  temperature: 0.2,
+}
+
+/** 服务商预设：一键填 API 地址；models 为 /models 拉取失败时的常见模型兜底 */
+export interface AiProviderPreset {
+  id: string
+  name: string
+  baseUrl: string
+  models: string[]
+}
+
+export const AI_PROVIDER_PRESETS: AiProviderPreset[] = [
+  {
+    id: 'deepseek',
+    name: 'DeepSeek',
+    baseUrl: 'https://api.deepseek.com',
+    models: ['deepseek-chat', 'deepseek-reasoner'],
+  },
+  {
+    id: 'openai',
+    name: 'OpenAI',
+    baseUrl: 'https://api.openai.com/v1',
+    models: ['gpt-4o-mini', 'gpt-4o'],
+  },
+  {
+    id: 'custom',
+    name: '自定义（OpenAI 兼容）',
+    baseUrl: '',
+    models: [],
+  },
+]
+
+/** 按 API 地址匹配预设；未匹配到视为自定义 */
+export function matchAiProvider(baseUrl: string): string {
+  const url = String(baseUrl || '').trim().replace(/\/+$/, '')
+  return AI_PROVIDER_PRESETS.find(p => p.baseUrl && p.baseUrl === url)?.id || 'custom'
 }
 
 // ---------- 灵屿岛说明页 / 胶囊文案 ----------

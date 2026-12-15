@@ -9,10 +9,14 @@
  * 摆放坐标复用 planPdfLayout，保证与界面提示的「输出 N 张纸」一致；
  * PDF 页以 Form XObject 复用（矢量不失真），图片未旋转时以原始字节直嵌（不重编码）。
  */
-import { PDFDocument, degrees } from 'pdf-lib'
-import type { PDFEmbeddedPage, PDFImage } from 'pdf-lib'
+import fontkit from '@pdf-lib/fontkit'
+import {
+  PDFDocument, PDFNumber, PDFOperator, PDFOperatorNames, degrees, rgb,
+} from 'pdf-lib'
+import type { PDFFont, PDFEmbeddedPage, PDFImage } from 'pdf-lib'
 import { planPdfLayout } from './pdflayout'
 import type { PdfFit, PdfLayoutOptions, PdfOrientation, PdfPaperSize, PdfPerSheet, PdfSize } from './pdflayout'
+import { findFontBytes } from './pdfproc'
 
 export interface PagePdfImage {
   bytes: Uint8Array
@@ -43,6 +47,19 @@ export function pageVisualSize(item: Pick<PagePdfItem, 'width' | 'height' | 'rot
     : { width: item.width, height: item.height }
 }
 
+/** OCR 文字层的一行：box 为原始位图像素坐标（左上原点），文字渲染在对应位置 */
+export interface OcrTextLayerLine {
+  text: string
+  box: { x1: number; y1: number; x2: number; y2: number }
+}
+
+/** 某一页的透明文字层：imageW/imageH 是 box 所在位图的像素尺寸 */
+export interface OcrTextLayer {
+  imageW: number
+  imageH: number
+  lines: OcrTextLayerLine[]
+}
+
 export interface PagesPdfOptions {
   paper: PdfPaperSize
   orientation: PdfOrientation
@@ -50,6 +67,14 @@ export interface PagesPdfOptions {
   fit: PdfFit
   scalePercent: number
   marginPt: number
+  /**
+   * 双层 PDF 的透明文字层，按下标对应 items。
+   * 提供后会在每个页面上叠加「真实图像 + 不可见的 OCR 文字」，
+   * 文字用 pdf-lib 文本渲染模式 3（不描边不填充）绘制，可被搜索/复制但不显示。
+   */
+  textLayers?: Array<OcrTextLayer | null>
+  /** 透明文字所需的中文字体字节；缺省在生成时探测系统字体 */
+  fontBytes?: Uint8Array
 }
 
 export interface PagesPdfResult {
@@ -102,6 +127,15 @@ export async function buildPagesPdf(
 
   const out = await PDFDocument.create()
 
+  // 双层 PDF：入参带了文字层才嵌入中文字体（优先字形子集，TTC 等降级全量）
+  let textFont: PDFFont | null = null
+  if (options.textLayers?.some((layer) => layer?.lines.length)) {
+    const fontBytes = options.fontBytes ?? await findFontBytes()
+    out.registerFontkit(fontkit)
+    try { textFont = await out.embedFont(fontBytes as any, { subset: true }) }
+    catch { textFont = await out.embedFont(fontBytes as any) }
+  }
+
   // 统计每份 PDF 用到的页，一次嵌入，避免重复解析
   const needed = new Map<string, Set<number>>()
   for (const plan of sheets) {
@@ -142,6 +176,7 @@ export async function buildPagesPdf(
 
   for (const plan of sheets) {
     const sheet = out.addPage([plan.width, plan.height])
+    // 文字层的不可见模式只在绘制文字期间开启，页面内容（尤其嵌入 PDF 自带的文字）不受影响
     for (const cell of plan.pages) {
       const item = items[cell.pageIndex]
       const visual = sizes[cell.pageIndex]
@@ -164,12 +199,16 @@ export async function buildPagesPdf(
         const embed = embeddedPages.get(`${item.pdf.sourceId}:${item.pdf.pageIndex}`)
         if (!embed) continue
         sheet.drawPage(embed, { ...place(embed.width * scale, embed.height * scale), rotate: degrees(angle) })
+        if (textFont) drawOcrTextLayer(sheet, options.textLayers?.[cell.pageIndex], textFont,
+          embed.width, embed.height, cell, angle, scale)
         continue
       }
 
       const image = await imageOf(cell.pageIndex)
       if (!image) continue
       sheet.drawImage(image, { ...place(image.width * scale, image.height * scale), rotate: degrees(angle) })
+      if (textFont) drawOcrTextLayer(sheet, options.textLayers?.[cell.pageIndex], textFont,
+        image.width, image.height, cell, angle, scale)
     }
   }
 
@@ -177,6 +216,67 @@ export async function buildPagesPdf(
   out.setCreator('灵屿工作室 · PDF 工具')
 
   return { bytes: await out.save(), sheets: sheets.length, pages: items.length }
+}
+
+/**
+ * 在已绘制页面内容的位置叠加不可见 OCR 文字层。
+ * OCR 框坐标基于原图（baseW × baseH，未旋转），与页面内容共用同一 place()/scale/angle 变换，
+ * 因此搜索/复制到的文字位置与视觉文字完全对齐。
+ */
+function drawOcrTextLayer(
+  sheet: ReturnType<PDFDocument['addPage']>,
+  layer: OcrTextLayer | null | undefined,
+  font: PDFFont,
+  baseW: number,
+  baseH: number,
+  cell: { x: number; y: number; width: number; height: number },
+  angle: number,
+  scale: number,
+): void {
+  if (!layer?.lines.length || !baseW || !baseH) return
+  const drawW = baseW * scale
+  const drawH = baseH * scale
+  let ox = cell.x
+  let oy = cell.y
+  if (angle === 90) ox = cell.x + cell.width
+  else if (angle === 180) { ox = cell.x + cell.width; oy = cell.y + cell.height }
+  else if (angle === 270) oy = cell.y + cell.height
+
+  const rad = angle * Math.PI / 180
+  const cos = Math.cos(rad)
+  const sin = Math.sin(rad)
+  const sx = drawW / layer.imageW
+  const sy = drawH / layer.imageH
+
+  // 仅在这段文字前后切换渲染模式，避免影响已绘制的页面内容（含嵌入 PDF 自带文字）
+  sheet.pushOperators(PDFOperator.of(PDFOperatorNames.SetTextRenderingMode, [PDFNumber.of(3)]))
+  for (const line of layer.lines) {
+    const text = String(line.text || '').replace(/\s+/g, ' ').trim()
+    if (!text) continue
+    const { x1, y1, x2, y2 } = line.box
+    if (!(x2 > x1 && y2 > y1)) continue
+    // OCR 坐标原点在左上；PDF 原点在左下，故 y 需翻转
+    const lx = x1 * sx
+    const ly = (layer.imageH - y2) * sy
+    const px = ox + lx * cos - ly * sin
+    const py = oy + lx * sin + ly * cos
+    const boxH = (y2 - y1) * sy
+    const boxW = (x2 - x1) * sx
+    let size = Math.max(3, Math.min(96, boxH * 0.92))
+    // 字太宽时按框宽收缩，避免文字溢出到相邻行
+    const rawWidth = font.widthOfTextAtSize(text, size)
+    if (rawWidth > boxW * 1.05 && rawWidth > 0) size = Math.max(2, size * (boxW * 1.05) / rawWidth)
+    sheet.drawText(text, {
+      x: px,
+      // 基线略高于框底，贴合字形主体
+      y: py + size * 0.08,
+      size,
+      font,
+      rotate: degrees(angle),
+      color: rgb(0, 0, 0),
+    })
+  }
+  sheet.pushOperators(PDFOperator.of(PDFOperatorNames.SetTextRenderingMode, [PDFNumber.of(0)]))
 }
 
 /** 判断一批页面是否都来自同一份 PDF（用于默认文件名） */

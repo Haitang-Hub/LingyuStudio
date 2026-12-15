@@ -14,6 +14,8 @@ import {
   type ScreenShot,
   type ReadTextResult,
   type TextEncoding,
+  type AiChatResult,
+  type AiModelsResult,
 } from '@lingyu/shared'
 
 /** 二进制 → base64（标准字母表，与 Rust 侧 base64 crate 对应；分块避免栈溢出） */
@@ -39,6 +41,11 @@ export async function readBytes(path: string): Promise<Uint8Array> {
 export async function readHead(path: string, len: number): Promise<Uint8Array> {
   const buf = await invoke<ArrayBuffer>(CMD.FILE_HEAD, { path, len })
   return new Uint8Array(buf)
+}
+
+/** 内存字节写入系统临时目录，返回路径（ext 不带点；供拖入的 .doc 等无路径文件落盘） */
+export async function writeTemp(bytes: Uint8Array, ext: string): Promise<string> {
+  return invoke<string>(CMD.FILE_WRITE_TEMP, { b64: bytesToBase64(bytes), ext })
 }
 
 export async function readText(path: string): Promise<ReadTextResult> {
@@ -194,6 +201,23 @@ export function screenCapture(): Promise<ScreenShot> {
 /** 显示全屏选区层，用户拖拽框选；结果通过 snip-captured / snip-cancelled 事件返回 */
 export function startRegionSnip(): Promise<void> {
   return invoke<void>(CMD.SCREEN_REGION_START)
+}
+
+// ---------- AI 模型（Rust 经系统 curl 发起，绕开 WebView CSP） ----------
+
+/** body 为完整 OpenAI-compatible 请求体；本函数只传参，不落日志 */
+export function aiChat(
+  baseUrl: string,
+  apiKey: string,
+  body: string,
+  timeoutSec: number,
+): Promise<AiChatResult> {
+  return invoke<AiChatResult>(CMD.AI_CHAT, { baseUrl, apiKey, body, timeoutSec })
+}
+
+/** 拉取 /models 列表，同时验证连通性；不传业务数据 */
+export function aiModels(baseUrl: string, apiKey: string): Promise<AiModelsResult> {
+  return invoke<AiModelsResult>(CMD.AI_MODELS, { baseUrl, apiKey })
 }
 
 // ---------- 系统操作 ----------

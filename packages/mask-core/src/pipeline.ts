@@ -712,6 +712,58 @@ export async function replaceDocxTextFile(
   }
 }
 
+/**
+ * 人员信息批量替换：一次解压，把多组 from→to 依次应用到 Office XML 文本块，
+ * 只写出一份副本，原文件永不覆盖。长串优先，避免「地址中含姓名」时短串先被改掉
+ * 导致长串失配；每组仍沿用 replaceXmlText 的跨 run / 忽略空白匹配口径。
+ */
+export async function replaceDocxTextPairsFile(
+  filePath: string,
+  pairs: Array<{ from: string; to: string }>,
+  outPath: string | undefined,
+  opts: any = {},
+): Promise<FileProcResult> {
+  const list = (pairs || [])
+    .map((p) => ({ from: String(p?.from ?? ''), to: String(p?.to ?? '') }))
+    .filter((p) => p.from && p.from !== p.to)
+    .sort((a, b) => b.from.length - a.from.length)
+  try {
+    if (!list.length || !outPath) {
+      return {
+        ok: false, path: filePath, skipped: 'not-found',
+        reason: !list.length ? '没有有效的替换项' : '无法确定产物路径',
+      }
+    }
+    const files = unzipSync(await io.readBytes(filePath))
+    let count = 0
+    const textEdits: TextEdit[] = []
+    const patched: Record<string, Uint8Array> = {}
+    for (const name of Object.keys(files)) {
+      if (!OFFICE_PARTS.some((re) => re.test(name))) continue
+      if (isMetadataPart(name)) continue
+      let xml = textDec.decode(files[name])
+      let changed = false
+      for (const p of list) {
+        const r = replaceXmlText(xml, p.from, p.to, { caseSensitive: !!opts.caseSensitive })
+        if (r.count > 0) {
+          xml = r.xml
+          count += r.count
+          textEdits.push(...r.edits)
+          changed = true
+        }
+      }
+      if (changed) patched[name] = textEnc.encode(xml)
+    }
+    if (!count) {
+      return { ok: false, path: filePath, skipped: 'not-found', reason: '文档中未找到要替换的文本' }
+    }
+    await io.writeBytes(outPath, zipSync({ ...files, ...patched }))
+    return { ok: true, path: filePath, maskedPath: outPath, count, textEdits }
+  } catch (err: any) {
+    return { ok: false, path: filePath, skipped: skipReasonForError(err), reason: String((err && err.message) || err) }
+  }
+}
+
 /** 「手动遮盖」：对 PDF 指定页的归一化矩形做不可逆涂黑（命名与自动遮盖一致） */
 export async function redactPdfRectsFile(
   filePath: string,

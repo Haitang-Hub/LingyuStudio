@@ -6,6 +6,7 @@ node_modules/
 
 # 构建产物
 dist/
+output/
 apps/lingyu/dist/
 apps/lingyu/src-tauri/target/
 apps/lingyu/src-tauri/gen/schemas/

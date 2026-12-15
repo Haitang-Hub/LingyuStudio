@@ -1,7 +1,7 @@
 {
   "name": "@lingyu/lingyu",
   "productName": "灵屿工作室",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "灵屿：本地文档工作台 + 灵动岛敏感信息屏蔽",
   "private": true,
   "type": "module",
@@ -21,7 +21,9 @@
     "@tauri-apps/api": "catalog:",
     "@tauri-apps/plugin-dialog": "catalog:",
     "@tauri-apps/plugin-updater": "^2.0.0",
-    "lucide-vue-next": "^0.577.0"
+    "fflate": "^0.8.2",
+    "lucide-vue-next": "^0.577.0",
+    "xlsx": "0.18.5"
   },
   "devDependencies": {
     "@tauri-apps/cli": "catalog:",

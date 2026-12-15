@@ -15,11 +15,14 @@ import {
   ChevronLeft, ChevronRight, Crop, Download, Fullscreen, LoaderCircle, Play, Undo2,
   Scan, ScanLine, Search, X, ImagePlus,
 } from 'lucide-vue-next'
+import { collectDropped, foldersNotice, listNames, extOfName } from './dropFiles'
 import { pdfjs } from '@lingyu/engine'
 import {
   bytesToBase64, buildFlowFromBlocks, expandQuad, extOf,
   ocrAvailable, ocrRecognize, readBytes, startRegionSnip, writeBytes,
+  maskText, restoreText as restoreMaskedText,
 } from '@lingyu/mask-core'
+import { ensureStore, maskStore } from './mask-actions'
 import type { OcrLine, ScreenShot } from '@lingyu/shared'
 
 const props = defineProps<{
@@ -58,6 +61,10 @@ interface ScanItem {
   flowText: string
   /** 本次识别的原始文本，用于「还原原文」 */
   rawText: string
+  /** 全文屏蔽前的文本；非空表示当前处于屏蔽状态，可一键还原 */
+  beforeMaskText: string
+  /** 最近一次屏蔽生成文本，用于判断屏蔽后是否又手动编辑过 */
+  maskedTextSnapshot: string
   /** 排除区域列表（原图像素坐标），为空则整图识别 */
   roi: Roi[]
   checked: boolean
@@ -71,8 +78,8 @@ const focusLineId = ref('')
 const engineReady = ref(false)
 const roiMode = ref(false)
 const roiDraft = ref<Roi | null>(null)
-/** 平铺整页：把整张图片缩放到当前视口内完整显示 */
-const fitMode = ref(false)
+/** 平铺整页：把整张图片缩放到当前视口内完整显示（默认整页，无需每次手动点） */
+const fitMode = ref(true)
 const fitStyle = ref<Record<string, string>>({})
 const pageScroll = ref<HTMLDivElement | null>(null)
 const dragging = ref(false)
@@ -100,12 +107,22 @@ const activeIndex = computed(() => items.value.findIndex((i) => i.id === activeI
 const prevItem = computed(() => activeIndex.value > 0 ? items.value[activeIndex.value - 1]! : null)
 const nextItem = computed(() => activeIndex.value >= 0 && activeIndex.value < items.value.length - 1 ? items.value[activeIndex.value + 1]! : null)
 const checkedItems = computed(() => items.value.filter((i) => i.checked))
+const allChecked = computed(() => items.value.length > 0 && checkedItems.value.length === items.value.length)
+const someChecked = computed(() => checkedItems.value.length > 0 && !allChecked.value)
+/** 队列头「全选」：勾选全部页面；已全选时点击取消全选 */
+function toggleCheckAll(): void {
+  const next = !allChecked.value
+  for (const item of items.value) item.checked = next
+}
 const queueTargets = computed(() => checkedItems.value.length ? checkedItems.value : items.value)
 /** 批量识别只处理未识别过的页面；已完成的保留结果与编辑，失败的可重试 */
 const batchTargets = computed(() => queueTargets.value.filter((i) => i.status === 'idle' || i.status === 'error'))
 const busyDisabled = computed(() => busy.value)
-/** 只导出当前显示的这一页，且必须是本页已识别并确有文字 */
+/** 只导出当前显示的这一页，且必须是本页已识别并确有文字（原功能不变） */
 const canExport = computed(() => !!activeItem.value && activeItem.value.status === 'done' && activeItem.value.lines.length > 0)
+/** 单独按钮的导出目标：勾选页中已识别且有文字的页 */
+const exportTargets = computed<ScanItem[]>(() => checkedItems.value.filter((i) => i.status === 'done' && i.lines.length > 0))
+const canExportSelected = computed(() => exportTargets.value.length > 0)
 const textEdited = computed(() => !!activeItem.value && activeItem.value.flowText !== activeItem.value.rawText)
 const charCount = computed(() => (activeItem.value?.flowText || '').replace(/\s/g, '').length)
 
@@ -153,7 +170,11 @@ async function addBytes(name: string, bytes: Uint8Array): Promise<void> {
     return
   }
   if (!IMAGE_EXTS.includes(ext)) {
-    showNotice(`${name}：暂不支持该图片格式（tif/tiff 浏览器无法解码）`, 'error')
+    if (ext === 'tif' || ext === 'tiff') {
+      showNotice(`${name}：tif/tiff 浏览器无法解码，请先转成 PNG / JPG`, 'error')
+    } else {
+      showNotice(`${name}：不支持的文件格式${ext ? `（.${ext}）` : ''}，请拖入图片或 PDF`, 'error')
+    }
     return
   }
   let bitmap: ImageBitmap
@@ -167,7 +188,7 @@ async function addBytes(name: string, bytes: Uint8Array): Promise<void> {
     id: uid(), name, ext,
     pageIndex: 0, width: bitmap.width, height: bitmap.height, bytes,
     url: URL.createObjectURL(new Blob([bytes as BlobPart])),
-    status: 'idle', error: '', elapsedMs: 0, allLines: [], lines: [], flowText: '', rawText: '',
+    status: 'idle', error: '', elapsedMs: 0, allLines: [], lines: [], flowText: '', rawText: '', beforeMaskText: '', maskedTextSnapshot: '',
     roi: [], checked: false,
   }
   bitmap.close()
@@ -204,7 +225,7 @@ async function addPdfBytes(name: string, bytes: Uint8Array): Promise<void> {
         id: uid(), name: `${name} · 第 ${p} 页`, ext: 'png',
         pageIndex: p - 1, width: canvas.width, height: canvas.height, bytes: pageBytes,
         url: URL.createObjectURL(new Blob([pageBytes as BlobPart])),
-        status: 'idle', error: '', elapsedMs: 0, allLines: [], lines: [], flowText: '', rawText: '',
+        status: 'idle', error: '', elapsedMs: 0, allLines: [], lines: [], flowText: '', rawText: '', beforeMaskText: '', maskedTextSnapshot: '',
         roi: [], checked: false,
       })
     } catch {
@@ -227,14 +248,27 @@ function onFileChange(event: Event): void {
   void addFiles(files)
 }
 
-async function addFiles(files: File[]): Promise<void> {
+async function addFiles(files: File[], folders: string[] = []): Promise<void> {
+  const usable: File[] = []
+  const bad: string[] = []
+  const empty: string[] = []
   for (const file of files) {
+    const ext = extOfName(file.name)
+    if (ext !== 'pdf' && !IMAGE_EXTS.includes(ext)) { bad.push(file.name); continue }
+    if (file.size === 0) { empty.push(file.name); continue }
+    usable.push(file)
+  }
+  if (bad.length) showNotice(`不支持的文件：${listNames(bad)}（仅支持图片与 PDF）`, 'error')
+  else if (empty.length) showNotice(`文件是空的，无法识别：${listNames(empty)}`, 'error')
+  for (const file of usable) {
     try {
       await addBytes(file.name, new Uint8Array(await file.arrayBuffer()))
     } catch (error) {
       showNotice(`${file.name}：${error instanceof Error ? error.message : String(error)}`, 'error')
     }
   }
+  // 文件夹问题比「已添加」更重要，放在最后覆盖提示
+  if (folders.length) showNotice(foldersNotice(folders), 'error')
 }
 
 async function addPaths(paths: string[]): Promise<void> {
@@ -348,8 +382,12 @@ function onDragOver(event: DragEvent): void {
 function onDrop(event: DragEvent): void {
   event.preventDefault()
   dragging.value = false
-  const files = Array.from(event.dataTransfer?.files ?? [])
-  if (files.length) void addFiles(files)
+  const { files, folders } = collectDropped(event.dataTransfer)
+  if (!files.length) {
+    showNotice(folders.length ? foldersNotice(folders) : '没有拖入文件，请把图片或 PDF 拖到窗口内容区', 'error')
+    return
+  }
+  void addFiles(files, folders)
 }
 
 /* ---------------- 识别 ---------------- */
@@ -374,6 +412,8 @@ function applyRoiFilter(item: ScanItem): void {
   const flow = buildFlowFromBlocks(item.lines)
   item.rawText = String(flow.text || '')
   item.flowText = item.rawText
+  item.beforeMaskText = ''
+  item.maskedTextSnapshot = ''
   if (wasEdited) showNotice('排除区域已变更，文本已按当前选区重建（手动编辑已还原）')
   redrawOverlay()
 }
@@ -390,6 +430,8 @@ async function recognizeOne(item: ScanItem): Promise<void> {
       item.lines = []
       item.flowText = ''
       item.rawText = ''
+      item.beforeMaskText = ''
+      item.maskedTextSnapshot = ''
       item.status = 'done'
       item.elapsedMs = Math.round(performance.now() - started)
       showNotice(`${item.name}：未识别到文字`)
@@ -409,6 +451,8 @@ async function recognizeOne(item: ScanItem): Promise<void> {
     item.lines = lines
     item.rawText = String(flow.text || '')
     item.flowText = item.rawText
+    item.beforeMaskText = ''
+    item.maskedTextSnapshot = ''
     item.elapsedMs = Math.round(performance.now() - started)
     item.status = 'done'
     focusLineId.value = ''
@@ -516,7 +560,71 @@ function restoreText(): void {
   const item = activeItem.value
   if (!item) return
   item.flowText = item.rawText
+  item.beforeMaskText = ''
+  item.maskedTextSnapshot = ''
   showNotice('已还原为本次识别的原始文本')
+}
+
+/** 全文屏蔽：只改右侧可编辑文本，不改图片、识别行或原始文件；沿用共享检测项与屏蔽方式 */
+async function maskFullText(): Promise<void> {
+  const item = activeItem.value
+  if (!item?.flowText.trim() || busy.value) return
+  busy.value = true
+  busyLabel.value = '正在屏蔽全文…'
+  try {
+    await ensureStore()
+    const result = maskText(item.flowText, maskStore.vault, {
+      toggles: maskStore.settings.toggles,
+      maskStyle: maskStore.settings.maskStyle,
+    })
+    if (!result.items.length) {
+      showNotice('未检测到需要屏蔽的敏感信息')
+      return
+    }
+    item.beforeMaskText = item.flowText
+    item.flowText = result.masked
+    item.maskedTextSnapshot = result.masked
+    await maskStore.persistVault()
+    showNotice(`全文已屏蔽 ${result.items.length} 处，可随时还原`)
+  } catch (error) {
+    showNotice(`屏蔽失败：${error instanceof Error ? error.message : String(error)}`, 'error')
+  } finally {
+    busy.value = false
+    busyLabel.value = ''
+  }
+}
+
+/** 还原全文屏蔽：优先回到屏蔽前快照；若用户又在屏蔽结果上编辑过，先还原其中可识别的编码 */
+async function restoreFullText(): Promise<void> {
+  const item = activeItem.value
+  if (!item || busy.value) return
+  if (!item.beforeMaskText && !item.flowText.includes('〔')) {
+    showNotice('当前全文没有屏蔽内容')
+    return
+  }
+  busy.value = true
+  busyLabel.value = '正在还原全文…'
+  try {
+    await ensureStore()
+    if (item.beforeMaskText && item.flowText === item.maskedTextSnapshot) {
+      item.flowText = item.beforeMaskText
+    } else {
+      const result = restoreMaskedText(item.flowText, maskStore.vault)
+      item.flowText = result.text
+      if (!result.resolved) {
+        showNotice('没有可还原的编码；「仅已屏蔽」方式产生的文本无法自动还原', 'error')
+        return
+      }
+      showNotice(`全文已还原 ${result.resolved} 处`)
+    }
+    item.beforeMaskText = ''
+    item.maskedTextSnapshot = ''
+  } catch (error) {
+    showNotice(`还原失败：${error instanceof Error ? error.message : String(error)}`, 'error')
+  } finally {
+    busy.value = false
+    busyLabel.value = ''
+  }
 }
 
 /* ---------------- 区域框选 ---------------- */
@@ -623,24 +731,43 @@ function applyFit(): void {
 
 /* ---------------- 导出 TXT ---------------- */
 
+/** 原功能：只下载当前页文字 */
 async function exportText(): Promise<void> {
   const item = activeItem.value
   if (!canExport.value || !item) {
     showNotice('当前图片还没有识别结果，请先识别本页', 'error')
     return
   }
-  const baseName = item.name.replace(/\.[^.]+$/, '') || 'OCR识别结果'
+  await writeText([item])
+}
+
+/** 单独按钮：下载所有勾选页的文字，合并为一个 TXT 并按页码分段 */
+async function exportSelectedText(): Promise<void> {
+  if (!canExportSelected.value) {
+    showNotice('所选页面还没有识别结果，请先识别', 'error')
+    return
+  }
+  await writeText(exportTargets.value)
+}
+
+async function writeText(targets: ScanItem[]): Promise<void> {
+  const multi = targets.length > 1
+  const baseName = multi
+    ? `OCR识别文本-${targets.length}页`
+    : (targets[0]!.name.replace(/\.[^.]+$/, '') || 'OCR识别结果')
   const target = await save({
-    title: '导出 OCR 文本',
+    title: multi ? `导出 ${targets.length} 页 OCR 文本` : '导出 OCR 文本',
     defaultPath: `${baseName}.txt`,
     filters: [{ name: 'TXT', extensions: ['txt'] }],
   })
   if (!target) return
-  // 只写当前显示图片的文字，避免混入其他页的内容
-  const text = item.flowText || ''
+  // 多页用页码分段，单页保持原样（只写本页文字，不混入其他页）
+  const text = multi
+    ? targets.map((item, i) => `===== 第 ${i + 1} 页：${item.name} =====\n${item.flowText || ''}`).join('\n\n')
+    : (targets[0]!.flowText || '')
   try {
     await writeBytes(target, new TextEncoder().encode(text))
-    showNotice(`已导出「${item.name}」的文字`)
+    showNotice(multi ? `已导出 ${targets.length} 页的文字` : `已导出「${targets[0]!.name}」的文字`)
   } catch (error) {
     showNotice(`导出失败：${error instanceof Error ? error.message : String(error)}`, 'error')
   }
@@ -692,10 +819,29 @@ onBeforeUnmount(() => {
 <template>
   <div class="ocr-scan" :class="{ 'queue-hidden': props.queueCollapsed, 'tools-hidden': props.toolsCollapsed, dragging }"
     @dragover="onDragOver" @dragleave.prevent="dragging = false" @drop="onDrop">
+  <!-- 拖入效果：取景框 + 扫描光带 -->
+  <div v-if="dragging" class="scan-drop">
+    <div class="sd-stage">
+      <div class="sd-paper"><i></i><i></i><i></i><i></i><i class="short"></i><i class="short"></i></div>
+      <span class="sd-corner tl"></span>
+      <span class="sd-corner tr"></span>
+      <span class="sd-corner bl"></span>
+      <span class="sd-corner br"></span>
+      <span class="sd-beam"></span>
+    </div>
+    <div class="sd-text">
+      <strong>松开开始识别</strong>
+      <span>图片 / PDF 自动排队，逐页识别</span>
+    </div>
+  </div>
     <aside v-if="!props.queueCollapsed" class="scan-queue" :style="{ width: `${props.ctxWidth || 250}px` }">
       <div class="queue-head">
-        <strong>扫描队列</strong>
-        <span>{{ items.length }} 页</span>
+        <label class="queue-check-all" :class="{ disabled: !items.length }">
+          <input type="checkbox" :checked="allChecked" :indeterminate.prop="someChecked"
+            :disabled="!items.length" @change="toggleCheckAll" />
+          <span>全选</span>
+        </label>
+        <span class="queue-count">{{ items.length }} 页<template v-if="checkedItems.length"> · 已选 {{ checkedItems.length }}</template></span>
       </div>
       <input ref="mixedInput" type="file" multiple accept="image/*,.pdf" hidden @change="onFileChange" />
       <div class="queue-list">
@@ -723,6 +869,10 @@ onBeforeUnmount(() => {
       <div class="queue-foot">
         <button class="wide-btn primary" :disabled="busyDisabled || !batchTargets.length" @click="recognizeBatch">
           <Play :size="14" /> {{ checkedItems.length ? `识别选中 ${batchTargets.length} 页` : `全部识别 ${batchTargets.length} 页` }}
+        </button>
+        <button class="wide-btn" :disabled="busyDisabled || !canExportSelected"
+          :title="`把勾选的 ${exportTargets.length} 页全文合并为一个 TXT`" @click="exportSelectedText">
+          <Download :size="14" /> 下载所选文本（{{ exportTargets.length }} 页）
         </button>
         <span v-if="progress" class="queue-progress">{{ progress }}</span>
       </div>
@@ -833,7 +983,10 @@ onBeforeUnmount(() => {
 
       <div v-else class="text-pane">
         <div class="text-pane-head">
-          <span>可直接编辑；导出的 TXT 使用此文本</span>
+          <span>可编辑；导出的 TXT 使用此文本</span>
+          <button class="link-btn" :disabled="!activeItem?.flowText.trim() || busy" @click="maskFullText">屏蔽全文</button>
+          <button v-if="activeItem?.beforeMaskText || activeItem?.flowText.includes('〔')" class="link-btn"
+            :disabled="busy" @click="restoreFullText">还原全文</button>
           <button v-if="textEdited" class="link-btn" @click="restoreText">还原原文</button>
         </div>
         <textarea :value="activeItem?.flowText || ''" :disabled="!activeItem"
@@ -850,14 +1003,40 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.ocr-scan { height: 100%; display: flex; min-height: 0; background: var(--bg); }
-.ocr-scan.dragging { outline: 2px dashed var(--accent); outline-offset: -4px; }
+.ocr-scan { position: relative; height: 100%; display: flex; min-height: 0; background: var(--bg); }
+/* 拖入效果：深色取景框 + 上下往复的扫描光带 */
+.scan-drop { position: absolute; inset: 0; z-index: 50; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 20px; background: rgba(212,222,235,.92); backdrop-filter: blur(3px); pointer-events: none; animation: sd-fade .16s ease-out; }
+.sd-stage { position: relative; width: 184px; height: 232px; }
+.sd-paper { position: absolute; inset: 12px; display: flex; flex-direction: column; gap: 12px; padding: 24px 17px; overflow: hidden; background: #fff; border: 1px solid var(--border-strong); border-radius: 5px; box-shadow: 0 18px 38px rgba(15,23,42,.22); }
+.sd-paper i { display: block; height: 6px; border-radius: 3px; background: #cbd5e1; }
+.sd-paper i:nth-child(2) { width: 84%; }
+.sd-paper i:nth-child(3) { width: 66%; }
+.sd-paper i:nth-child(4) { width: 90%; }
+.sd-paper i.short { width: 46%; }
+.sd-paper i.short + i.short { width: 32%; }
+.sd-corner { position: absolute; width: 17px; height: 17px; border: 2px solid var(--accent); }
+.sd-corner.tl { left: 0; top: 0; border-right: 0; border-bottom: 0; border-radius: 4px 0 0 0; }
+.sd-corner.tr { right: 0; top: 0; border-left: 0; border-bottom: 0; border-radius: 0 4px 0 0; }
+.sd-corner.bl { left: 0; bottom: 0; border-right: 0; border-top: 0; border-radius: 0 0 0 4px; }
+.sd-corner.br { right: 0; bottom: 0; border-left: 0; border-top: 0; border-radius: 0 0 4px 0; }
+.sd-beam { position: absolute; left: 7px; right: 7px; height: 2px; background: linear-gradient(90deg, transparent, #356f96 22%, #8ecbe8 50%, #356f96 78%, transparent); box-shadow: 0 0 12px 3px rgba(53,111,150,.45); animation: sd-scan 1.7s ease-in-out infinite alternate; }
+.sd-text { display: flex; flex-direction: column; align-items: center; gap: 6px; text-align: center; }
+.sd-text strong { font-size: 15px; font-weight: 600; letter-spacing: .4px; color: #1f3b52; }
+.sd-text span { font-size: 11.5px; color: #5b6b7d; }
+@keyframes sd-scan { from { top: 13px; opacity: .35; } 50% { opacity: 1; } to { top: 217px; opacity: .35; } }
+@keyframes sd-fade { from { opacity: 0; } to { opacity: 1; } }
 .scan-queue { width: 250px; flex: none; display: flex; flex-direction: column; min-height: 0; background: var(--panel); border-right: 1px solid var(--border); }
 .queue-head { height: 38px; flex: none; display: flex; align-items: center; justify-content: space-between; padding: 0 12px; border-bottom: 1px solid var(--border); }
 .queue-head strong { font-size: 13px; font-weight: 500; }
-.queue-head span { color: var(--muted); font-size: 11px; }
+.queue-count { color: var(--muted); font-size: 11px; }
+.queue-check-all { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-size: 12px; color: #475569; }
+.queue-check-all.disabled { opacity: .45; cursor: not-allowed; }
+.queue-check-all input { width: 14px; height: 14px; margin: 0; cursor: pointer; accent-color: var(--accent); }
+.queue-check-all.disabled input { cursor: not-allowed; }
+.queue-check-all:hover:not(.disabled) { color: var(--accent); }
 .queue-list { flex: 1; overflow-y: auto; padding: 6px; }
 .queue-item { display: flex; align-items: center; gap: 6px; padding: 6px; border-radius: 8px; cursor: pointer; }
+.queue-item input { width: 14px; height: 14px; flex: none; margin: 0; accent-color: var(--accent); cursor: pointer; }
 .queue-item:hover { background: var(--panel-alt); }
 .queue-item.active { background: var(--accent-soft); }
 .queue-thumb { width: 34px; height: 34px; flex: none; border: 1px solid var(--border); border-radius: 5px; overflow: hidden; background: #fff; }
@@ -873,7 +1052,7 @@ onBeforeUnmount(() => {
 .queue-empty { padding: 36px 12px; text-align: center; color: var(--muted); }
 .queue-empty p { margin: 10px 0 3px; font-size: 12px; }
 .queue-empty small { font-size: 10px; }
-.queue-foot { padding: 8px; border-top: 1px solid var(--border); }
+.queue-foot { padding: 8px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 6px; }
 .wide-btn { width: 100%; display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 7px; border: 1px solid var(--border); border-radius: 6px; background: #fff; font-size: 12px; }
 .wide-btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 .queue-progress { display: block; margin-top: 6px; font-size: 10px; color: var(--accent); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -909,7 +1088,7 @@ onBeforeUnmount(() => {
 .scan-statusbar .status-pager { display: flex; align-items: center; gap: 3px; justify-self: center; flex: none; }
 .scan-statusbar .status-pager .rt-icon-btn { width: 24px; height: 24px; }
 .scan-statusbar .status-right { justify-self: end; font-variant-numeric: tabular-nums; }
-.scan-notice { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 10; max-width: 80%; padding: 7px 12px; border-radius: 8px; font-size: 11px; background: #fff; border: 1px solid var(--border); box-shadow: 0 6px 18px rgba(15,23,42,.1); }
+.scan-notice { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 10; max-width: 80%; padding: 7px 12px; border-radius: 8px; font-size: 11.5px; background: #fff; border: 1px solid var(--border); box-shadow: 0 6px 18px rgba(15,23,42,.1); }
 .scan-notice.error { border-color: var(--red); color: var(--red); }
 .scan-busy { position: absolute; right: 12px; top: 48px; z-index: 10; display: flex; align-items: center; gap: 6px; padding: 5px 9px; border-radius: 7px; background: #fff; border: 1px solid var(--border); color: var(--accent); font-size: 11px; }
 .spin { animation: spin 1s linear infinite; }
@@ -938,7 +1117,7 @@ onBeforeUnmount(() => {
 .para-text { flex: 1; word-break: break-word; white-space: pre-wrap; }
 .tool-empty { padding: 18px 8px; text-align: center; color: var(--muted); font-size: 11px; }
 .text-pane { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 6px; margin: 0 10px 10px; }
-.text-pane-head { display: flex; align-items: center; gap: 6px; font-size: 10px; color: var(--muted); }
+.text-pane-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 10px; color: var(--muted); }
 .link-btn { margin-left: auto; border: none; background: transparent; color: var(--accent); font-size: 11px; padding: 0; }
 .text-pane textarea { flex: 1; min-height: 0; resize: none; padding: 8px; border: 1px solid var(--border); border-radius: 7px; font-size: 11px; line-height: 1.7; background: #fff; color: var(--text); }
 .text-pane textarea:focus { outline: none; border-color: var(--accent); }

@@ -100,6 +100,12 @@ export function orgLevelOf(value) {
 }
 const HAN_RE = /^[\u4e00-\u9fa5]+$/;
 const NAME_RE = /^[\u4e00-\u9fa5]{2,8}(?:·[\u4e00-\u9fa5]{2,8})?$/;
+// 民族名称是法定登记项，与姓名相邻出现（「女，汉族，1980年…出生」）时会被人口学
+// 锚点当成姓名候选。民族是封闭集合、绝不可能指称某个自然人，按结构直接拒绝。
+const ETHNIC_NAME_RE = /^(?:汉|回|满|藏|蒙古|维吾尔|苗|彝|壮|布依|朝鲜|侗|瑶|白|土家|哈尼|哈萨克|傣|黎|傈僳|佤|畲|高山|拉祜|水|东乡|纳西|景颇|柯尔克孜|土|达斡尔|仫佬|羌|布朗|撒拉|毛南|仡佬|锡伯|阿昌|普米|塔吉克|怒|乌孜别克|俄罗斯|鄂温克|德昂|保安|裕固|京|塔塔尔|独龙|鄂伦春|赫哲|门巴|珞巴|基诺)族$/;
+// 文书里「证据一」「一件」「一答」这类编号/量词残片不是姓名；「…等」是列举收尾词。
+// 都是封闭语法类，不涉及任何姓名清单。
+const NON_NAME_PATTERN_RE = /^证据[一二三四五六七八九十百\d]+$|^[一二三四五六七八九十\d](?:件|答|项|条|款|点|人|方)$|等$/;
 const NAME_BAD_CHAR_RE = /[的了吗呢吧啊呀嘛了着过不没]/;
 const NAME_ROLE_TAIL_RE = /[人员者师长犯告象方罪]$/;
 const ADMIN_TAIL_RE = /(?:省|自治区|自治州|地区|市|区|县|旗|盟|镇|乡|街道|苏木|村|社区)$/;
@@ -113,6 +119,9 @@ const NAME_TAIL_PARTICLE_RE = /[因由被系向对经从给替把将并而则就
 // 只对 ≥3 字候选生效（两字名「张其」这类不受影响）。
 // 「卡就是」「这就是」这类句子残片靠内嵌「就/是」挡下（真名不含判断系词/副词「就」）。
 const NAME_INNER_FUNCTION_RE = /[并而且及或则其该此各每本我你他她它就是]/;
+// 抽象名词化后缀：三字以上的「合法性 / 关联性 / 可操作性」不是自然人姓名；
+// 两字名（如「张性」）不受影响。按构词形态拒绝，不维护词表。
+const NAME_ABSTRACT_TAIL_RE = /性$/;
 const ADMIN_FOLLOW_RE = /^(?:省|自治区|自治州|地区|市|区|县|旗|盟|镇|乡|街道|苏木|村|社区)/;
 const PHYSICAL_END_RE = /[，,。；;、：:（）()\s]/;
 const VERB_USE_AFTER_RE = /[了着过]/;
@@ -162,6 +171,25 @@ const NON_PERSON_NOUNS = new Set([
   // 序数/时间副词：属于封闭的语法副词类，不能指称某个人
   // （「被告人最后陈述」曾被确认为姓名「最后」）。
   '最后', '首先', '其次', '再次', '起初', '最初', '之后', '之前', '以后', '以前',
+  // 问句应答词与笔录常用陈述语：在「申请人：清楚。」「均答：明白。」这类
+  // 字段式问答里，冒号锚点后的应答词会被误确认为姓名并全篇传播。属封闭的
+  // 应答/陈述词类，不能指称某个自然人。
+  '清楚', '明白', '无异议', '有异议', '是的', '不是', '没有', '知道了',
+  '听清楚', '听清', '详见', '略记', '承认', '认可',
+  // 笔录连接词/结构残片：角色词贪婪吞入的「与被」「及被」「一答」「书面」等。
+  '与被', '及被', '与申请', '一答', '书面', '一致', '关系', '借给', '借款', '承诺',
+  '事务所等', '员等', '是什么',
+  // 表格标题/说明性名词与常见动词：「当事人信息」「所填信息」里的「信息」
+  // 会被误当姓名种子；「向被告催讨」里的「催讨」是谓语动词，同样不能指人。
+  '信息', '催讨', '催促', '催要', '催告',
+  // 代理/当事人等身份词被换行切开后的残片：签名栏「委托代理人：    委托代理\n人：」
+  // 会让「委托」被当作跳过的谓语，剩下的「代理」在行末被角色锚点确认成姓名，
+  // 再经全文传播把正文每个「代理」都高亮。整词和切分残片都不能指称自然人。
+  '代理', '代理人', '委托', '委托代理', '委托代理人', '诉讼代理', '诉讼代理人',
+  '当事', '当事人', '调解', '调解员',
+  // 情态/方式副词：紧贴在话语动词前（「调解员：特别告知：…」「郑重告知」），
+  // 冒号锚点 + 后随动词会把两字副词确认成姓名并全篇传播。封闭副词类，不能指人。
+  '特别', '郑重', '重点', '简要', '明确', '正式', '口头', '另行', '单独', '专门', '着重', '再次',
 ]);
 function isNonPersonNoun(value) {
   return NON_PERSON_NOUNS.has(String(value || ''));
@@ -207,11 +235,15 @@ export function validName(value) {
     && !NAME_ROLE_TAIL_RE.test(s)
     && !ADMIN_TAIL_RE.test(s)
     && !ORG_TAIL_RE.test(s)
+    && !ETHNIC_NAME_RE.test(s)
+    && !NON_NAME_PATTERN_RE.test(s)
     // 单字虚词不能收尾：三字以上的姓名不会以介词/连词/副词结尾。
     // 「受援人因涉嫌犯盗窃罪」的「受援人因」（角色词+介词）曾被子句锚点确认。
     && !(s.length >= 3 && NAME_TAIL_PARTICLE_RE.test(s))
     // 内部夹连词/代词同样不是姓名（「损失并获」「一张其」）。
-    && !(s.length >= 3 && NAME_INNER_FUNCTION_RE.test(s));
+    && !(s.length >= 3 && NAME_INNER_FUNCTION_RE.test(s))
+    // 抽象名词化收尾（合法性 / 关联性）不是姓名。
+    && !(s.length >= 3 && NAME_ABSTRACT_TAIL_RE.test(s));
 }
 
 /**
@@ -223,6 +255,8 @@ export function isSafeNameForCache(value) {
   return validName(s)
     && !isNonPersonNoun(s)
     && !isFieldPhrase(s)
+    && !ETHNIC_NAME_RE.test(s)
+    && !NON_NAME_PATTERN_RE.test(s)
     && !PHRASE_VERB_BAD_RE.test(s)
     && !PHRASE_TAIL_BAD_RE.test(s);
 }
@@ -307,8 +341,8 @@ const CRIME_FOLLOW_RE = /^(?:贿赂|受贿|行贿|索贿|贪污|挪用|侵占|�
 // 审判员出庭/书记员记录/证人：到庭是动词短语，附：证人名单是名册短语，
 // 在记录/已到庭以句首功能字开头——它们与「角色词+姓名」结构同形，一律不确认。
 const PHRASE_HEAD_BAD_RE = /^[在已正将要该各均皆无每某]/;
-const PHRASE_VERB_BAD_RE = /(?:出庭|入庭|开庭|休庭|闭庭|退庭|复庭|到庭|提审|宣判|宣布|传唤|起立|坐下|落座|肃静|安静|候审|带到|带入|记录|回避|缺席|签名|告知|会见|述职|值庭|阅卷|参与|参加|陪同|陈述|答辩|举证|质证|宣读|讯问|发问|作证|签字|盖章|捺印|到场|到案|在逃|出示|出具|展示|提供|提交|调取|负责|担任|主管|分管|兼任|任职|调任|主持|主抓|名单|名册|花名|登记|签到|表明|说明|发表|举行|召开|上诉|起诉|诉称|报案|报警|受伤|死亡|服刑|赔偿|谅解|退赃|许可)$/;
-const PHRASE_TAIL_BAD_RE = /[册表簿单页栏在就和与时后]$/;
+const PHRASE_VERB_BAD_RE = /(?:出庭|入庭|开庭|休庭|闭庭|退庭|复庭|到庭|提审|宣判|宣布|传唤|起立|坐下|落座|肃静|安静|候审|带到|带入|记录|回避|缺席|签名|告知|会见|述职|值庭|阅卷|参与|参加|陪同|陈述|答辩|举证|质证|宣读|讯问|发问|作证|签字|盖章|捺印|到场|到案|在逃|出示|出具|展示|提供|提交|调取|负责|担任|主管|分管|兼任|任职|调任|主持|主抓|名单|名册|花名|登记|签到|表明|说明|发表|举行|召开|上诉|起诉|诉称|报案|报警|受伤|死亡|服刑|赔偿|谅解|退赃|付清|还清|结清|交清|清偿|偿还|归还|退还|返还|支付|履行|汇入|转入|存入|缴纳|交纳|付给|交给|给付|补齐|补足|许可)$/;
+const PHRASE_TAIL_BAD_RE = /[册表簿单页栏在就和与时后事]$/;
 
 // 嵌套角色词用封闭职务名词表精确匹配。纯词尾形态会把庭审叙述拆出伪姓名：
 // 「请公诉人及其他诉讼参与人入庭」→「入庭」、「核对被告人身份」→「身份」
@@ -498,9 +532,13 @@ function roleCandidates(text) {
         // 只认 ≤3 字，避免把「负责人张罗商议」「被告人认罪认罚」整段当姓名。
         const blockClosed = raw.length <= 3 && len === raw.length
           && !text.slice(0, m.index).trim() && !text.slice(end).trim();
-        // 精确角色名词（辩护人/被害人/证人…封闭表）后接 2~3 字候选 + 标点/段末：
-        // 不需要冒号或独占行，也不会把「出庭/证言/陈述」这类动作宾语当姓名。
-        const exactRoleClosed = exactRole && len <= 3
+      // 精确角色名词（辩护人/被害人/证人…封闭表）后接 2~3 字候选 + 标点/段末：
+      // 不需要冒号或独占行，也不会把「出庭/证言/陈述」这类动作宾语当姓名。
+      // 角色词前紧跟介词（「向申请人付清；」「由被申请人承担。」）时，
+      // 角色词是宾语、后面跟的是谓语动词，整段没有姓名，一律不确认。
+      const prepBefore = exactRole
+        && /(?:向|给|由|对|为|替|跟|同|与|经|归|至|到|把|将|被)$/.test(text.slice(0, m.index));
+      const exactRoleClosed = exactRole && !prepBefore && len <= 3
           && (PHYSICAL_END_RE.test(after) || !after)
           && !PHRASE_HEAD_BAD_RE.test(value)
           && !(value.length === 2 && PHRASE_VERB_BAD_RE.test(value))
@@ -618,7 +656,7 @@ const NEGATIVE_HEAD_RE = /^(?:非|未|无|不|没|违|涉嫌|犯罪)/;
 // 助动词/情态词开头同样不是姓名，而且会与后一个词连成更长的伪候选：
 // 「被告人应当如实供述」曾把「应当如实」当成 4 字姓名（后随「供述」闭合）。
 // 这是封闭的语法类（助动词/情态副词），不是姓名或姓氏清单。
-const FUNCTION_HEAD_RE = /^(?:应当|应该|应到|愿意|必须|需要|可以|有权|无权|依法|依照|根据|按照|如实|自愿|主动|已经|是否|能否|同意|拒绝|要求|申请|共同|分别|一起|先后|均)/;
+const FUNCTION_HEAD_RE = /^(?:应当|应该|应到|愿意|必须|需要|可以|有权|无权|依法|依照|根据|按照|如实|自愿|主动|已经|是否|能否|同意|拒绝|要求|申请(?!人|执行)|共同|分别|一起|先后|均)/;
 // 候选尾巴上粘着助动词同理不是姓名（「张三应当」）：三字以上才判，避免误伤
 // 以「当/该」收尾的两字真名。
 const FUNCTION_TAIL_RE = /(?:应当|应该|可以|必须|需要|同意|拒绝|要求|申请|如实|自愿|依法|已经)$/;
@@ -848,8 +886,7 @@ function resumeHeaderName(blocks, known) {
     const m = RESUME_HEADER_SPLIT_RE.exec(cur);
     if (!m) continue;
     const name = m[1];
-    if (!validName(name) || isNonPersonNoun(name) || isFieldPhrase(name)
-      || PHRASE_VERB_BAD_RE.test(name) || PHRASE_TAIL_BAD_RE.test(name)) continue;
+    if (!isSafeNameForCache(name)) continue;
     const rest = cur.slice(name.length).trim();
     const next = i + 1 < blocks.length ? blocks[i + 1].trim() : '';
     if (!RESUME_DEMOGRAPHIC_RE.test(rest) && !RESUME_DEMOGRAPHIC_RE.test(next)) continue;
@@ -860,6 +897,9 @@ function resumeHeaderName(blocks, known) {
 /* ---------------- 地址：居民身份证格式（行政区划链 + 落点要素） ---------------- */
 
 const ADDRESS_GUIDE_RE = /(?:户籍所在地及住址|户籍所在地|经常居住地|户籍地址|户籍地|住所地|居住地|暂住地|现住址|通讯地址|联系地址|家庭住址|详细地址|办公地址|家庭地址|注册地|所在地|住址|地址|籍贯|原籍|祖籍|出生地|户籍|现住|暂住|居住|家住|住于|住在|位于|坐落于|住|案发地点|案发地|发案地|现场位于|前往|途经|到达|抵达)\s*[:：]?\s*/g;
+// 以「地」收尾的地址引导词（机构回溯时的完整左边界）。仅用于机构检测：
+// 引导词本身绝不能成为机构字号的一部分，否则会吞进「所地」这类残片。
+const ADDRESS_GUIDE_TAIL_RE = /(?:住所|户籍所在地|户籍|经常居住|居住|现住|暂住|所在|联系|通讯|家庭|详细|办公|注册|出生|案发|发案)地$/;
 
 // 行政区划链：按 省 → 市 → 县/区 → 乡镇/街道 → 村/社区 顺序逐级可选解析。
 // 名称段须为 1~8 位纯汉字且不含行政区划后缀字与泛指代词，
@@ -1044,6 +1084,13 @@ function isOrgLeftBreak(text, ch, start, brandEnd, suffixEnd) {
   // 右侧能解析出行政区划链才断开（防「住房和城乡建…」这类字号误断）。
   if ((ch === '住' || ch === '址')
     && scanAdminChain(text.slice(start, suffixEnd)).level) return true;
+  // 「住所地安徽省临安市肖陇区文峰办事处时大庄141号2户」的「住所地」是完整引导词：
+  // 若只在「住」处断开，机构会吞下「所地安徽省…办事处」，与真正地址部分重叠且
+  // 优先级更高，导致地址尾段「时大庄141号2户」完全漏遮。整词断开后机构与地址
+  // 同起点，重叠消解按「遮大必遮小」保留完整地址。
+  if (ch === '地'
+    && ADDRESS_GUIDE_TAIL_RE.test(text.slice(Math.max(0, start - 12), start))
+    && scanAdminChain(text.slice(start, suffixEnd)).level) return true;
   if (ch === '经') {
     // 「经××局/经汉东…」是介词；「经纬/经济/经开区」是字号或地名缩写，不能断。
     if (/^开[发区]|^纬|^济|^贸|^技/.test(rightBrand)) return false;
@@ -1109,6 +1156,11 @@ function detectOrgs(text) {
         }
         break;
       }
+      // 「调解中心驻东林区法院」的「驻」是派驻关系动词：前一个完整机构后缀后
+      // 紧跟「驻」时，断点应落在「驻」之前（保留「驻东林区法院」整体），否则
+      // 法院会被吞进前一机构字号、整段超长后两个机构一起漏遮。
+      // 「中国农业银行临江市支行」的后缀后不是「驻」，不受影响。
+      if (ch === '驻' && suffixEndingAt(text, start - 1)) { start--; break; }
       // 「系」可作系动词，但「系统」是常见字号组成部分；经/和需语境判断。
       if (!/[\u4e00-\u9fa5]/.test(ch) || isOrgLeftBreak(text, ch, start, brandEnd, m.index + suffix.length)) break;
       if (suffix === '公司' && suffixEndingAt(text, start)) { adjacentToOrg = true; break; }
@@ -1174,7 +1226,7 @@ function addHashNames(out, text, hashes) {
       if (!HAN_RE.test(value) || !hashes.has(hashName(value))) continue;
       // 传播层同样做姓名形状/守卫校验：缓存可能来自旧版检测器（毒哈希），
       // 只凭哈希命中就遮会让「日出生」「现在」「有权」这类字段词/功能词复活。
-      if (!validName(value) || isNonPersonNoun(value) || isFieldPhrase(value)) continue;
+      if (!isSafeNameForCache(value)) continue;
       out.push(item('name', start, start + len, value, false));
       for (let k = start; k < start + len; k++) COVERED.add(k);
       break;
@@ -1278,7 +1330,12 @@ export function detectEntities(text, options: any = {}) {
   if (options.knownNames) for (const v of options.knownNames) known.name.add(v);
   for (const type of ['name', 'org', 'address']) {
     if (toggles[type] === false) continue;
-    for (const value of known[type]) addLiteralHits(out, source, type, value);
+    for (const value of known[type]) {
+      // 传播前再过一次姓名守卫：缓存 / 外部传入的实体可能来自旧版检测器，
+      // 只凭原值匹配会让「特别」「借款事」「合法性」这类伪姓名全篇扩散。
+      if (type === 'name' && !isSafeNameForCache(value)) continue;
+      addLiteralHits(out, source, type, value);
+    }
   }
   if (toggles.address !== false && options.knownPlaces) {
     for (const value of options.knownPlaces) addLegacyPlaceHits(out, source, value);
@@ -1325,8 +1382,7 @@ function confirmCoordinatedNames(blocks, known) {
             const value = m[1];
             // 与其他确认路径同闸：功能词/字段词/非人名词（「张东与公款，」
             // 会把「公款」带进实体表并全篇传播）一律不收。
-            if (!validName(value) || known.name.has(value)) continue;
-            if (isNonPersonNoun(value) || isFieldPhrase(value)) continue;
+            if (!isSafeNameForCache(value) || known.name.has(value)) continue;
             known.name.add(value);
             changed = true;
           }
@@ -1350,7 +1406,10 @@ export function collectEntities(input, options = {}) {
 
   for (const block of blocks) {
     const local = detectLocalNames(block);
-    for (const it of local.items) known.name.add(it.value);
+    // 入表统一闸：检测出的候选必须先过缓存守卫才进入实体表。此前 local.items
+    // 被无条件写入，导致「清楚/明白/汉族/借款」这类误判种子进入实体表，再经
+    // addLiteralHits 在全案卷逐字传播，把普通词批量遮成姓名。
+    for (const it of local.items) if (isSafeNameForCache(it.value)) known.name.add(it.value);
     ambiguous.push(...local.ambiguous);
     weakTitle.push(...local.weakTitle);
     for (const hit of detectAddresses(block)) known.address.add(hit.value);
@@ -1362,9 +1421,7 @@ export function collectEntities(input, options = {}) {
     // 表格相邻块：标签后是姓名才收；动作词（宣布/记录）与泛称（证言/经理）
     // 不是姓名，避免「审判长 / 宣布」被误收。
     const tableValue = blocks[i].trim();
-    if (isPersonTableLabel(blocks[i - 1]) && validName(tableValue)
-      && !isNonPersonNoun(tableValue) && !isFieldPhrase(tableValue)
-      && !PHRASE_VERB_BAD_RE.test(tableValue)) known.name.add(tableValue);
+    if (isPersonTableLabel(blocks[i - 1]) && isSafeNameForCache(tableValue)) known.name.add(tableValue);
   }
 
   // 简历版式锚点：姓名行 + 人口学证据行（性别/出生年）。
@@ -1405,7 +1462,7 @@ export function collectEntities(input, options = {}) {
       const b = stats.get(unique[1]);
       if (a.next.size === b.next.size && unique[0].length === unique[1].length) continue;
     }
-    known.name.add(unique[0]);
+    if (isSafeNameForCache(unique[0])) known.name.add(unique[0]);
   }
 
   // 精确头衔锚点后的两字候选（weakTitle）：单处证据不足，须全文件复现 ≥3 次、
@@ -1423,7 +1480,7 @@ export function collectEntities(input, options = {}) {
       && (name.startsWith(c.value) || c.value.startsWith(name)))) continue;
     weakEligible.add(c.value);
   }
-  for (const value of weakEligible) known.name.add(value);
+  for (const value of weakEligible) if (isSafeNameForCache(value)) known.name.add(value);
 
   return known;
 }

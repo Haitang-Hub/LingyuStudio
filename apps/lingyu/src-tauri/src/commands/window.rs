@@ -86,6 +86,49 @@ fn cursor_in_window(win: &tauri::WebviewWindow) -> bool {
     (c.x as f64) >= pos.x as f64 && (c.x as f64) < pos.x as f64 + size.width as f64 && (c.y as f64) >= pos.y as f64 && (c.y as f64) < pos.y as f64 + size.height as f64
 }
 
+/// 让辅助窗口不出现在 Alt+Tab / 任务视图（Win+Tab）里。
+///
+/// 原因：tao 的 `skip_taskbar(true)` 只调 `ITaskbarList::DeleteTab`，窗口仍带
+/// `WS_EX_APPWINDOW`（tao `WindowFlags::ON_TASKBAR` 默认开启），DWM 照样把它当
+/// 应用窗口列进窗口切换器；卡片标题就取自建窗时的 `.title(...)`。
+/// 去掉 APPWINDOW 并加上 TOOLWINDOW 是 Win32 的标准排除方式，不影响
+/// 置顶、透明分层、拖放与 hover 唤回。
+///
+/// 注意：tao `WindowState::apply_diff` 会在 setResizable 等操作时重算
+/// GWL_EXSTYLE（`api.ts::applyLayout` 每次布局都会切换 resizable），把这里
+/// 的修改冲掉，所以除建窗后调用一次外，还在看门狗里定期兜底。
+#[cfg(target_os = "windows")]
+pub fn exclude_from_task_switcher(win: &tauri::WebviewWindow) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, SetWindowLongW, SetWindowPos, GWL_EXSTYLE, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_APPWINDOW,
+        WS_EX_TOOLWINDOW,
+    };
+    // Tauri 依赖 windows 0.62，本项目为 0.61：HWND 只是 *mut c_void 包装，按指针转接
+    let Ok(native) = win.hwnd() else { return };
+    let hwnd = HWND(native.0);
+    unsafe {
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let want = (ex & !WS_EX_APPWINDOW.0) | WS_EX_TOOLWINDOW.0;
+        if want != ex {
+            SetWindowLongW(hwnd, GWL_EXSTYLE, want as i32);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn exclude_from_task_switcher(_win: &tauri::WebviewWindow) {}
+
 fn ensure_topmost(app: &tauri::AppHandle) {
     for label in ["pill", "panel"] {
         if let Some(w) = app.get_webview_window(label) {
@@ -93,6 +136,15 @@ fn ensure_topmost(app: &tauri::AppHandle) {
             if w.is_visible().unwrap_or(false) && !w.is_always_on_top().unwrap_or(true) {
                 let _ = w.set_always_on_top(true);
             }
+        }
+    }
+}
+
+/// 兜底：tao 重算窗口样式后及时修回，避免辅助窗口冒进 Alt+Tab
+fn ensure_task_switcher_hidden(app: &tauri::AppHandle) {
+    for label in ["pill", "panel", "snip"] {
+        if let Some(w) = app.get_webview_window(label) {
+            exclude_from_task_switcher(&w);
         }
     }
 }
@@ -145,6 +197,8 @@ pub fn spawn_watchdog(app: tauri::AppHandle) {
                 cursor_in_pill = inside;
                 std::thread::sleep(Duration::from_millis(200));
             }
+            // 与光标轮询同频：tao 的 apply_diff 重设样式后最多 200ms 修回
+            ensure_task_switcher_hidden(&app);
             // 置顶兜底：固定 600ms 节拍
             if last_topmost.elapsed() >= Duration::from_millis(600) {
                 ensure_topmost(&app);

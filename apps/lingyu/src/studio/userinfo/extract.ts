@@ -1,0 +1,939 @@
+/**
+ * 用户信息本地抽取器（无网络、无模型）。
+ *
+ * 支持两类文书：
+ *  1. 合订本 / 调解笔录等叙述式段落：从「申请人：张三，男……」里取字段；
+ *  2. 要素式起诉状表格：表格在应用里被拆成一行一个字段，按
+ *     「原告（自然人）→ 姓名 / 性别 / 证件号码 → 委托诉讼代理人 → ……」的
+ *     上下文把字段归到对应角色。
+ *
+ * 再做两件事：
+ *  - 按姓名 / 证件号合并同一人跨段落、跨文档的重复记录，只留一条；
+ *  - 核对一致性，范围严格限定为两类：
+ *      a. 同一人：个人信息字段在不同出处（可跨文档）取值不同 → 提示；
+ *      b. 同一文档内：案件要素前后表述不同 → 提示。
+ *    不同文书本来就是不同案件，案由 / 金额 / 利率天然不同，**不互相比对**，
+ *    否则把三份案卷放在一起就会产生大量假的「前后不匹配」。
+ *
+ * 所有比较都经过 normalize：统一全角字符、空白与中英文标点，
+ * 避免「(2026)」与「(2026）」这类排版差异被误报成冲突。
+ */
+
+export interface FieldValue {
+  value: string
+  where: string[]
+}
+
+export interface ExtractedPerson {
+  /** 稳定键：优先证件号，其次姓名 */
+  id: string
+  name: string
+  /** 文中出现的全部身份，按首次出现顺序（原告 / 委托诉讼代理人 / 律师等） */
+  roles: string[]
+  /** 合并了多少条原始记录（>1 即发生了重复提取） */
+  occurrences: number
+  fields: Record<string, FieldValue[]>
+  where: string[]
+  /** 该人员出现在哪些源文档中（取 where 的文档前缀） */
+  documents: string[]
+}
+
+export interface CaseFact {
+  key: string
+  label: string
+  values: FieldValue[]
+}
+
+export interface Conflict {
+  subject: string
+  field: string
+  values: FieldValue[]
+  note: string
+  /** person：同一人字段不一致（可跨文档）；case：同一文档内案件要素前后不一致 */
+  scope: 'person' | 'case'
+  /** 冲突涉及哪些源文档；case 恒为一份 */
+  documents: string[]
+}
+
+export interface ExtractResult {
+  persons: ExtractedPerson[]
+  facts: CaseFact[]
+  conflicts: Conflict[]
+  /** 原始记录条数 */
+  recordCount: number
+  /** 合并掉的同人重复记录数 */
+  deduped: number
+}
+
+interface RawRecord {
+  where: string
+  role: string
+  fields: Record<string, string>
+}
+
+/** 字段展示名（界面与冲突提示共用） */
+export const FIELD_LABELS: Record<string, string> = {
+  name: '姓名',
+  sex: '性别',
+  nation: '民族',
+  birth: '出生日期',
+  workUnit: '工作单位',
+  position: '职务',
+  employer: '所在单位',
+  idType: '证件类型',
+  address: '住所地',
+  residence: '经常居住地',
+  id: '证件号码',
+  phone: '联系电话',
+  deliveryAddress: '送达地址',
+  recipient: '收件人',
+  deliveryPhone: '送达电话',
+  caseNo: '案号',
+  caseType: '案由',
+  mediator: '调解员',
+  recorder: '记录员',
+  court: '法院',
+  org: '调解组织',
+  principal: '借款本金',
+  contractTotal: '合同总价',
+  claimAmount: '标的总额',
+  lawyerFee: '律师费',
+  legalFee: '法律咨询/诉讼指导费',
+  interestRate: '约定利率',
+  interestStart: '利息起算日',
+  afterInterestStart: '后续利息起算日',
+}
+
+/** 人员字段在界面与导出表里的稳定顺序；未列出的字段按字段名排后面 */
+export const PERSON_FIELD_ORDER = [
+  'sex', 'nation', 'birth', 'workUnit', 'position', 'employer', 'idType',
+  'id', 'phone', 'address', 'residence', 'deliveryAddress', 'recipient', 'deliveryPhone',
+]
+
+const DOC_TITLES = [
+  '调解笔录', '调解协议书', '调 解 协 议 书', '司法确认承诺书', '司法确认申请书',
+  '调解告知书', '调 解 告 知 书', '收费公示', '收 费 公 示', '保证书',
+  '自动履行承诺书', '确认调解意愿书', '民事起诉状',
+]
+
+/** 叙述式段落里可作为当事人身份开头的称谓 */
+const PARTY_HEAD = /^(原告|被告|第三人|上诉人|被上诉人|申请人|被申请人|申请执行人|被执行人|委托诉讼代理人|法定代理人|法定代表人|法人|辩护人|担保人|保证人|贷款人|借款人|出卖人|买受人|出租人|承租人|债权人|债务人)([一二三四五六七八九十\d]*)\s*[:：]/
+
+/** 要素式表格里的角色行（独占一行，不带冒号） */
+const ROLE_HEADER = /^(原告|被告|第三人|上诉人|被上诉人|申请人|被申请人|申请执行人|被执行人|委托诉讼代理人|法定代理人|法定代表人|法人|主要负责人|负责人|辩护人|证人|鉴定人|担保人|保证人|贷款人|借款人|出卖人|买受人|出租人|承租人|债权人|债务人)(?:[（(]([^）)]{1,12})[）)])?$/
+
+/** 辅助参与人：送达地址不应归到他们名下 */
+const AUX_ROLES = new Set(['委托诉讼代理人', '法定代理人', '法定代表人', '主要负责人', '负责人', '辩护人', '证人', '鉴定人'])
+
+const PARTY_SECTION_START = /^(当事人信息|诉讼参加人|诉讼参与人|当事人)$/
+const PARTY_SECTION_END = /^(诉讼请求和依据|诉讼请求|事实和理由|事实与理由|约定管辖和诉讼保全|证据清单)/
+const DELIVERY_HEADER = /^送达地址/
+
+/** 比较口径：全角→半角、去空白、统一标点、去句末点号 */
+export function normalize(s: string): string {
+  return String(s || '')
+    .replace(/[\uFF01-\uFF5E]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xFEE0))
+    .replace(/\s|　/g, '')
+    .replace(/[，、]/g, ',').replace(/[：]/g, ':').replace(/[；]/g, ';')
+    .replace(/[。]/g, '.').replace(/[（）]/g, (c) => (c === '（' ? '(' : ')'))
+    .replace(/^\.+|\.+$/g, '')
+    .toLowerCase()
+}
+
+/** 日期归一：2026年12月11日 → 2026-12-11（显示仍保留原文） */
+function normDateKey(s: string): string {
+  const m = /(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日/.exec(s)
+    || /(\d{4})-(\d{1,2})-(\d{1,2})/.exec(s)
+  if (!m) return normalize(s)
+  return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`
+}
+
+/** 日期类字段按日期口径比较，其余按通用口径 */
+function keyOf(field: string, value: string): string {
+  return /Start$/.test(field) ? normDateKey(value) : normalize(value)
+}
+
+function grab(text: string, re: RegExp): string {
+  const m = re.exec(text)
+  return m ? (m[1] || '').trim() : ''
+}
+
+function cleanValue(v: string): string {
+  return String(v || '').replace(/^[\s:：,，、]+|[\s:：,，、。;；]+$/g, '').trim()
+}
+
+/** 把「住所地XXX」「我的送达地址：XXX」这类前缀去掉，只留值 */
+function stripLabel(v: string): string {
+  return cleanValue(v.replace(/^(?:我的|其|本人)?(?:住所地|住所|住址|住址地|送达地址|地址|收件地址)\s*[:：]?\s*/, ''))
+}
+
+function sourceOf(where: string): string {
+  return String(where || '').split(' · ')[0] || ''
+}
+
+function sectionAt(lines: string[], index: number): string {
+  for (let i = index; i >= 0 && i >= index - 400; i--) {
+    const t = lines[i].replace(/\s/g, '')
+    if (DOC_TITLES.includes(t)) return t.replace(/\s/g, '')
+  }
+  return '正文'
+}
+
+/** 叙述式当事人段：申请人：柳如烟，女，汉族，1980年7月30日出生，住所地…，公民身份证号码：…，联系电话:…。 */
+function parseParty(line: string): RawRecord | null {
+  const c = line.replace(/\s/g, '')
+  const head = PARTY_HEAD.exec(c)
+  if (!head || /送达地址|收件人/.test(c)) return null
+  const body = c.slice(head[0].length)
+  // 没有出生日期/证件号/电话的「申请人：无异议。」不算当事人信息
+  if (!/出生|身份(?:证)?号码?|证件号码|联系电话|手机号码|电话/.test(body)) return null
+  const parts = body.split(/[，,]/)
+  const name = cleanValue(grab(parts[0] || '', /^([\u4e00-\u9fa5·]{2,20})$/))
+  if (!name) return null
+  const fields: Record<string, string> = { name }
+  const sexPart = parts.find((p) => /^(男|女)$/.test(p))
+  if (sexPart) fields.sex = sexPart
+  const nationPart = parts.find((p) => /^[\u4e00-\u9fa5]{1,6}族$/.test(p))
+  if (nationPart) fields.nation = nationPart
+  const birthPart = parts.find((p) => /\d{4}年\d{1,2}月\d{1,2}日出生/.test(p))
+  if (birthPart) fields.birth = grab(birthPart, /(\d{4}年\d{1,2}月\d{1,2}日)/)
+  const birthLabel = grab(c, /(?:出生日期|生日)\s*[:：](\d{4}年\d{1,2}月\d{1,2}日|\d{4}-\d{1,2}-\d{1,2})/)
+  if (birthLabel) fields.birth = birthLabel
+  const addressPart = parts.find((p) => /^(?:住所地|住所|住址|地址)/.test(p))
+  if (addressPart) fields.address = stripLabel(addressPart)
+  const id = grab(c, /(?:公民)?身份(?:证)?号码?\s*[:：]?\s*([0-9A-Za-z]{15,20})/)
+    || grab(c, /(?:统一社会信用代码|组织机构代码|证件号码)\s*[:：]?\s*([0-9A-Za-z]{15,20})/)
+  if (id) fields.id = id
+  const phone = grab(c, /(?:联系电话|手机号码?|电话)\s*[:：]?\s*(1[3-9]\d{9})/)
+  if (phone) fields.phone = phone
+  const position = grab(c, /(?:职务|职业)\s*[:：]\s*([\u4e00-\u9fa5]{2,10})/)
+  if (position) fields.position = position
+  const employer = grab(c, /(?:所在)?单位\s*[:：]\s*([\u4e00-\u9fa5]{2,30}?)(?=职务[:：]|$)/)
+  if (employer) fields.employer = employer
+  return { where: '', role: `${head[1]}${head[2] || ''}`, fields }
+}
+
+/** 送达地址段：「申请人：我的送达地址：…，收件人：柳如烟，联系电话：…」 */
+function parseDelivery(line: string): RawRecord | null {
+  const c = line.replace(/\s/g, '')
+  if (!/送达地址/.test(c) || !/收件人/.test(c)) return null
+  const recipient = grab(c, /收件人\s*[:：]\s*([\u4e00-\u9fa5·]{2,20})/)
+  if (!recipient) return null
+  const head = PARTY_HEAD.exec(c)
+  // 收件人即当事人本人时，用姓名参与合并；否则该送达记录会另成一条「未命名」
+  const fields: Record<string, string> = { recipient, name: recipient }
+  const address = grab(c, /送达地址\s*[:：]\s*([^，,；;]{4,120}?)(?=[，,]收件人|[。；;]|$)/)
+  if (address) fields.deliveryAddress = stripLabel(address)
+  const phone = grab(c, /(?:联系电话|电话)\s*[:：]?\s*(1[3-9]\d{9})/)
+  if (phone) fields.deliveryPhone = phone
+  return { where: '', role: head ? `${head[1]}${head[2] || ''}` : '当事人', fields }
+}
+
+/** 保证书里的「姓名:柳如烟」+「本案诉讼地位:申请人」 */
+function parseGuarantor(lines: string[], i: number): RawRecord | null {
+  const c = lines[i].replace(/\s/g, '')
+  const name = grab(c, /^姓名\s*[:：]\s*([\u4e00-\u9fa5·]{2,20})$/)
+  if (!name) return null
+  let role = '当事人'
+  for (let j = i + 1; j <= Math.min(i + 4, lines.length - 1); j++) {
+    const status = grab(lines[j].replace(/\s/g, ''), /^本案诉讼地位\s*[:：]\s*([^\n，,]{2,12})$/)
+    if (status) { role = status; break }
+  }
+  return { where: '', role, fields: { name } }
+}
+
+/** 从要素式表格的一行里抽取字段；inDelivery 表示当前位于送达地址小节 */
+function fieldFromLine(raw: string, inDelivery: boolean): Record<string, string> {
+  const c = raw.replace(/\s/g, '')
+  const out: Record<string, string> = {}
+  let m: RegExpExecArray | null
+
+  // 表格里「姓名：广亮 性别：男」会在同一行，姓名后要按下一个标签截断
+  if ((m = /姓名\s*[:：]\s*([\u4e00-\u9fa5·]{2,20}?)(?=性别[:：]|单位[:：]|职务[:：]|联系电话[:：]|$)/.exec(c))) out.name = m[1]
+  if ((m = /性别\s*[:：]\s*(男|女)/.exec(c))) out.sex = m[1]
+  if ((m = /出生日期\s*[:：]\s*(\d{4}年\d{1,2}月\d{1,2}日)/.exec(c))) out.birth = m[1]
+  if ((m = /民族\s*[:：]\s*([\u4e00-\u9fa5]{1,6}族?)/.exec(c))) out.nation = m[1]
+  if ((m = /工作单位\s*[:：]\s*([^:：]{1,20}?)(?=职务[:：]|$)/.exec(c))) out.workUnit = cleanValue(m[1])
+  if ((m = /职务\s*[:：]\s*([\u4e00-\u9fa5]{1,10}?)(?=联系电话[:：]|$)/.exec(c))) out.position = cleanValue(m[1])
+  if ((m = /(?:^|[^作])单位\s*[:：]\s*([\u4e00-\u9fa5]{2,30}?)(?=职务[:：]|$)/.exec(c))) out.employer = cleanValue(m[1])
+  if ((m = /(?:证件类型|证据类型|身份证件类型)\s*[:：]\s*([\u4e00-\u9fa5]{2,12})/.exec(c))) out.idType = m[1]
+  if ((m = /(?:公民身份证号码|身份证号(?:码)?|证件号码)\s*[:：]?\s*([0-9A-Za-z]{15,20})/.exec(c))) out.id = m[1]
+  if ((m = /(?:联系电话|手机号码?|电话)\s*[:：]?\s*(1[3-9]\d{9})/.exec(c))) {
+    if (inDelivery) out.deliveryPhone = m[1]
+    else out.phone = m[1]
+  }
+  if ((m = /^住所地(?:（户籍所在地）|\(户籍所在地\))?\s*[:：]?\s*(.+)$/.exec(c))) out.address = stripLabel(m[1])
+  if ((m = /^经常居住地\s*[:：]?\s*(.+)$/.exec(c))) out.residence = stripLabel(m[1])
+  if (inDelivery && (m = /^地址\s*[:：]\s*(.+)$/.exec(c))) out.deliveryAddress = stripLabel(m[1])
+  if (inDelivery && (m = /收件人\s*[:：]\s*([\u4e00-\u9fa5·]{2,20})/.exec(c))) out.recipient = m[1]
+
+  return out
+}
+
+/**
+ * 要素式起诉状：角色标题独占一行，后续字段按行出现。
+ * 每个角色先建记录（可能为空，最后过滤），姓名行同时修正出现位置。
+ */
+function parseElementStyle(lines: string[], whereAt: (i: number) => string): RawRecord[] {
+  const records: RawRecord[] = []
+  let inParty = false
+  let current: RawRecord | null = null
+  let party: RawRecord | null = null
+  let inDelivery = false
+
+  lines.forEach((line, i) => {
+    const c = line.replace(/\s/g, '')
+    if (!c) return
+    const role = ROLE_HEADER.exec(c)
+    if (role) {
+      const suffix = role[2] ? `（${role[2]}）` : ''
+      const rec: RawRecord = {
+        where: whereAt(i), role: `${role[1]}${suffix}`, fields: {},
+      }
+      records.push(rec)
+      if (AUX_ROLES.has(role[1])) current = rec
+      else { party = rec; current = rec }
+      inDelivery = false
+      return
+    }
+    if (PARTY_SECTION_START.test(c)) {
+      inParty = true; current = null; party = null; inDelivery = false
+      return
+    }
+    if (PARTY_SECTION_END.test(c)) {
+      inParty = false; current = null; inDelivery = false
+      return
+    }
+    if (DELIVERY_HEADER.test(c)) {
+      // 送达信息归到最近一位当事人，而非代理人
+      current = party || current
+      inDelivery = true
+      return
+    }
+    if (!inParty || !current) return
+    const fields = fieldFromLine(line, inDelivery)
+    if (!Object.keys(fields).length) return
+    for (const [key, value] of Object.entries(fields)) {
+      current.fields[key] = value
+      if (key === 'name') current.where = whereAt(i)
+    }
+  })
+
+  return records.filter((r) => {
+    const name = cleanValue(r.fields.name || '')
+    return name.length >= 2 && name.length <= 20
+  })
+}
+
+interface FactRule {
+  key: string
+  re: RegExp
+  /** 从捕获组里进一步清洗，默认原样 */
+  clean?: (s: string) => string
+  /** 从整行而非捕获组取值 */
+  full?: boolean
+}
+
+const FACT_RULES: FactRule[] = [
+  { key: 'caseNo', re: /[(（]\d{4}[)）]\s*调\s*\d+\s*号/g, full: true },
+  { key: 'caseType', re: /案由\s*[:：]\s*([\u4e00-\u9fa5]{2,20}纠纷)/g },
+  { key: 'caseType', re: /^[（(]([\u4e00-\u9fa5]{2,20}纠纷)[）)]/g },
+  // 法院名在正文里常带前文（「中心接受临安市东林区人民法院」），
+  // 用文中最常见的「XX市」作锚点，避免把前面的动词也吃进机构名
+  { key: 'court', re: /__CITY__市[\u4e00-\u9fa5]{2,6}[区县]人民法院/g, full: true },
+  {
+    // 必须带「XX市」前缀：否则正文里的「本调解中心」也会被当成机构名，造成假冲突
+    key: 'org', re: /[\u4e00-\u9fa5]{2,6}市[\u4e00-\u9fa5]{2,20}(?:人民调解委员会|调解中心|调解委员会)/g,
+    clean: (s) => cleanValue(s.replace(/^.*?(?=[\u4e00-\u9fa5]{2,8}市)/, '')),
+  },
+  // 只取「尚欠/欠…本金」，排除「支付…借款本金100000元」这类分期金额
+  { key: 'principal', re: /(?:尚欠|欠)(?:借款)?本金\s*([\d,，]+(?:\.\d+)?)\s*元/g },
+  { key: 'principal', re:/偿还借款本金\s*([\d,，]+(?:\.\d+)?)\s*元/g },
+  { key: 'contractTotal', re: /总价\s*([\d,，]+(?:\.\d+)?)\s*元/g },
+  { key: 'claimAmount', re: /标的总额\s*[:：]?\s*([\d,，]+(?:\.\d+)?)\s*元/g },
+  { key: 'lawyerFee', re: /律师费(?:用)?\s*[:：]?\s*([\d,，]+(?:\.\d+)?)\s*元/g },
+  { key: 'legalFee', re: /(?:法律咨询及诉讼指导费用|法律咨询服务费)\s*([\d,，]+(?:\.\d+)?)\s*元/g },
+  { key: 'interestRate', re: /利率[^\d\n]{0,10}(\d+(?:\.\d+)?)\s*%\s*\/\s*年/g, clean: (s) => `${s}%/年` },
+  { key: 'interestRate', re: /月利率\s*(\d+(?:\.\d+)?)\s*%/g, clean: (s) => `月利率${s}%` },
+]
+
+/** 文中最常见的「XX市」两字前缀，作为法院名匹配的锚点 */
+function dominantCity(text: string): string {
+  const counts = new Map<string, number>()
+  for (const m of text.matchAll(/([\u4e00-\u9fa5]{2})市/g)) {
+    counts.set(m[1], (counts.get(m[1]) || 0) + 1)
+  }
+  return [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || ''
+}
+
+/** 利息起算日：按「后续利息 / 利息」分别归组，避免把两个不同口径误判成冲突 */
+function parseInterestStart(line: string): Array<{ key: string; value: string }> {
+  const c = line.replace(/\s/g, '')
+  const out: Array<{ key: string; value: string }> = []
+  const re = /自(\d{4}年\d{1,2}月\d{1,2}日)起(?:计算)?至/g
+  let m: RegExpExecArray | null
+  while ((m = re.exec(c)) !== null) {
+    const before = c.slice(Math.max(0, m.index - 60), m.index)
+    const key = /后续利息|逾期利息|剩余全部款项/.test(before)
+      ? 'afterInterestStart'
+      : /利息|利率/.test(before) ? 'interestStart' : ''
+    if (key) out.push({ key, value: m[1] })
+  }
+  return out
+}
+
+function addValue(map: Map<string, FieldValue[]>, key: string, value: string, where: string): void {
+  const v = cleanValue(value)
+  if (!v) return
+  const list = map.get(key) ?? []
+  const hit = list.find((x) => keyOf(key, x.value) === keyOf(key, v))
+  if (hit) {
+    if (!hit.where.includes(where)) hit.where.push(where)
+  } else {
+    list.push({ value: v, where: [where] })
+  }
+  map.set(key, list)
+}
+
+/** 联合查找：姓名 / 证件号相同即视为同一人；电话不作为合并依据（代理人可能与当事人同号） */
+function groupRecords(records: RawRecord[]): ExtractedPerson[] {
+  const parent = records.map((_, i) => i)
+  const find = (i: number): number => {
+    while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i] }
+    return i
+  }
+  const union = (a: number, b: number): void => {
+    const ra = find(a), rb = find(b)
+    if (ra !== rb) parent[Math.max(ra, rb)] = Math.min(ra, rb)
+  }
+  const byId = new Map<string, number>()
+  const byName = new Map<string, number[]>()
+  records.forEach((r, i) => {
+    const id = keyOf('id', r.fields.id || '')
+    if (id) {
+      const prev = byId.get(id)
+      if (prev === undefined) byId.set(id, i)
+      else union(prev, i)
+    }
+    const name = keyOf('name', r.fields.name || '')
+    if (!name) return
+    const list = byName.get(name) ?? []
+    for (const prev of list) {
+      const a = records[prev].fields.id
+      const b = r.fields.id
+      // 同名但证件号明确不同：视为不同的人，避免重名误合并
+      if (a && b && keyOf('id', a) !== keyOf('id', b)) continue
+      union(prev, i)
+    }
+    list.push(i)
+    byName.set(name, list)
+  })
+
+  const groups = new Map<number, RawRecord[]>()
+  records.forEach((r, i) => {
+    const root = find(i)
+    const list = groups.get(root) ?? []
+    list.push(r)
+    groups.set(root, list)
+  })
+
+  const persons: ExtractedPerson[] = []
+  for (const list of groups.values()) {
+    const fields = new Map<string, FieldValue[]>()
+    const roles: string[] = []
+    const where: string[] = []
+    for (const r of list) {
+      for (const [k, v] of Object.entries(r.fields)) addValue(fields, k, v, r.where)
+      if (r.role && !roles.includes(r.role)) roles.push(r.role)
+      // 表格里「职务：律师」也是身份，补进角色便于按代理人 / 律师筛选
+      const position = r.fields.position
+      if (/^(律师|法律工作者|公证员)$/.test(position || '') && !roles.includes(position)) roles.push(position)
+      if (!where.includes(r.where)) where.push(r.where)
+    }
+    // 有更具体身份时，去掉送达段带来的泛称「当事人」
+    if (roles.length > 1) {
+      const specific = roles.filter((r) => r !== '当事人')
+      if (specific.length) roles.splice(0, roles.length, ...specific)
+    }
+    const name = fields.get('name')?.[0]?.value || list[0].fields.name || '未命名'
+    const idField = fields.get('id')?.[0]?.value
+    const documents = [...new Set(where.map(sourceOf).filter(Boolean))]
+    persons.push({
+      id: idField || `name:${normalize(name)}`,
+      name,
+      roles,
+      occurrences: list.length,
+      fields: Object.fromEntries(fields),
+      where,
+      documents,
+    })
+  }
+  // 信息多的人排前面，同等信息按出现顺序
+  return persons.sort((a, b) => (b.occurrences - a.occurrences) || a.where[0].localeCompare(b.where[0]))
+}
+
+/** 某字段是否真的存在不同取值（按字段口径归一后判断） */
+export function hasConflict(key: string, values: FieldValue[]): boolean {
+  return new Set(values.map((v) => keyOf(key, v.value))).size > 1
+}
+
+function docsOf(values: FieldValue[]): string[] {
+  return [...new Set(values.flatMap((v) => v.where.map(sourceOf)).filter(Boolean))]
+}
+
+/** 人员字段冲突：同一人在不同出处的取值不同，允许跨文档 */
+export function detectPersonConflicts(persons: ExtractedPerson[]): Conflict[] {
+  const out: Conflict[] = []
+  for (const p of persons) {
+    for (const [key, vals] of Object.entries(p.fields)) {
+      if (new Set(vals.map((v) => keyOf(key, v.value))).size > 1) {
+        out.push({
+          subject: p.name,
+          field: FIELD_LABELS[key] || key,
+          values: vals,
+          note: '同一个人在不同位置填写的信息不一致',
+          scope: 'person',
+          documents: docsOf(vals),
+        })
+      }
+    }
+  }
+  return out
+}
+
+/** 案件要素冲突：入参 facts 必须只来自同一份文档，否则会跨案件误报 */
+export function detectFactConflicts(facts: CaseFact[]): Conflict[] {
+  const out: Conflict[] = []
+  for (const f of facts) {
+    if (new Set(f.values.map((v) => keyOf(f.key, v.value))).size > 1) {
+      out.push({
+        subject: '案件信息',
+        field: f.label,
+        values: f.values,
+        note: '同一文档内前后表述不一致',
+        scope: 'case',
+        documents: docsOf(f.values),
+      })
+    }
+  }
+  return out
+}
+
+/** 单文档检测入口：人员 + 该文档内的案件要素 */
+export function detectConflicts(persons: ExtractedPerson[], facts: CaseFact[]): Conflict[] {
+  return [...detectPersonConflicts(persons), ...detectFactConflicts(facts)]
+}
+
+interface NumberedLine { text: string; no: number }
+
+/**
+ * PDF 文本层按视觉行输出，一个当事人信息段常被拆成三到四行：
+ * 「申请人：……出生，」→「住所地……，」→「公民身份证……，联系电话……」→「话:……。」
+ * 抽取器按逻辑段工作，先把这些续行并回当事人/送达段，避免只读到姓名性别、
+ * 漏掉地址、证件号和电话。保留首行真实行号，左侧原文定位仍准确。
+ */
+function logicalLines(text: string): NumberedLine[] {
+  const raw = String(text || '').replace(/\r/g, '').split('\n')
+    .map((text, i) => ({ text, no: i + 1 }))
+  const out: NumberedLine[] = []
+  let buffer = ''
+  let startNo = 0
+
+  const flush = () => {
+    if (!buffer) return
+    out.push({ text: buffer, no: startNo })
+    buffer = ''
+  }
+  const complete = (s: string) => /[。！？!?；;]$/.test(s)
+  const independent = (s: string) =>
+    /^(?:调解员|记录员|时间|地点|案号|案由|当事人|均答|问)[:：]/.test(s)
+    || ROLE_HEADER.test(s)
+    || DOC_TITLES.includes(s.replace(/\s/g, ''))
+
+  raw.forEach(({ text, no }) => {
+    const c = text.replace(/\s/g, '')
+    if (!c) return
+    const party = PARTY_HEAD.test(c)
+    const delivery = /送达地址/.test(c) && /收件人/.test(c)
+    if (party || delivery) {
+      flush()
+      buffer = c
+      startNo = no
+      if (complete(c)) flush()
+      return
+    }
+    if (buffer) {
+      if (independent(c)) { flush(); out.push({ text, no }); return }
+      buffer += c
+      if (complete(buffer)) flush()
+      return
+    }
+    out.push({ text, no })
+  })
+  flush()
+  return out
+}
+
+/** 从一份文档文本提取，source 用于标注出现位置 */
+export function extractUserInfo(text: string, source: string): ExtractResult {
+  const numbered = logicalLines(text)
+  const lines = numbered.map((l) => l.text)
+  const records: RawRecord[] = []
+  const factMap = new Map<string, FieldValue[]>()
+  const city = dominantCity(text)
+  const rules = FACT_RULES
+    .filter((r) => !r.re.source.includes('__CITY__') || city)
+    .map((r) => r.re.source.includes('__CITY__')
+      ? { ...r, re: new RegExp(r.re.source.replace('__CITY__', city), 'g') }
+      : r)
+  const whereAt = (i: number) => `${source} · ${sectionAt(lines, i)} · 第${numbered[i]?.no ?? i + 1}段`
+
+  lines.forEach((line, i) => {
+    const where = whereAt(i)
+    const c = line.replace(/\s/g, '')
+    if (!c) return
+    const add = (r: RawRecord | null) => { if (r) records.push({ ...r, where }) }
+    add(parseDelivery(line))
+    add(parseParty(line))
+    add(parseGuarantor(lines, i))
+
+    // 调解员 / 记录员只在独占一行且值为短姓名时取，避免「调解员：申请人柳如烟…」被截断
+    const mediator = grab(c, /^调解员\s*[:：]\s*([\u4e00-\u9fa5·]{2,4})$/)
+    if (mediator && !/年月日/.test(mediator)) addValue(factMap, 'mediator', mediator, where)
+    const recorder = grab(c, /^记录员\s*[:：]\s*([\u4e00-\u9fa5·]{2,4})$/)
+    if (recorder && !/年月日/.test(recorder)) addValue(factMap, 'recorder', recorder, where)
+
+    for (const rule of rules) {
+      const re = new RegExp(rule.re.source, rule.re.flags)
+      let m: RegExpExecArray | null
+      while ((m = re.exec(line)) !== null) {
+        const raw = rule.full ? m[0] : (m[1] || '')
+        addValue(factMap, rule.key, rule.clean ? rule.clean(raw) : raw, where)
+        if (m[0].length === 0) re.lastIndex++
+      }
+    }
+    for (const item of parseInterestStart(line)) addValue(factMap, item.key, item.value, where)
+  })
+
+  // 要素式表格里「标的总额」与金额分两行，这里把下一行的金额归到同一要素
+  let pendingClaim = false
+  lines.forEach((line, i) => {
+    const c = line.replace(/\s/g, '')
+    if (pendingClaim) {
+      const m = /^([\d,，]+(?:\.\d+)?)\s*元$/.exec(c)
+      if (m) addValue(factMap, 'claimAmount', m[1], whereAt(i))
+      pendingClaim = false
+    }
+    if (/^\d+[.、]?\s*标的总额$/.test(c)) pendingClaim = true
+  })
+
+  records.push(...parseElementStyle(lines, whereAt))
+
+  const ORDER = [
+    'caseNo', 'caseType', 'org', 'court', 'mediator', 'recorder',
+    'principal', 'contractTotal', 'claimAmount', 'lawyerFee', 'legalFee',
+    'interestRate', 'interestStart', 'afterInterestStart',
+  ]
+  const facts: CaseFact[] = ORDER.filter((k) => factMap.has(k)).map((key) => ({
+    key, label: FIELD_LABELS[key] || key, values: factMap.get(key)!,
+  }))
+  const persons = groupRecords(records)
+  const conflicts = detectConflicts(persons, facts)
+  return {
+    persons, facts, conflicts,
+    recordCount: records.length,
+    deduped: Math.max(0, records.length - persons.length),
+  }
+}
+
+function mergeFieldValues(into: Record<string, FieldValue[]>, from: Record<string, FieldValue[]>): void {
+  for (const [key, vals] of Object.entries(from)) {
+    const list = into[key] ?? []
+    for (const v of vals) {
+      const hit = list.find((x) => keyOf(key, x.value) === keyOf(key, v.value))
+      if (hit) {
+        for (const w of v.where) if (!hit.where.includes(w)) hit.where.push(w)
+      } else {
+        list.push({ value: v.value, where: [...v.where] })
+      }
+    }
+    into[key] = list
+  }
+}
+
+function sameIdentity(a: ExtractedPerson, b: ExtractedPerson): boolean {
+  const aId = a.fields.id?.[0]?.value
+  const bId = b.fields.id?.[0]?.value
+  if (aId && bId) return keyOf('id', aId) === keyOf('id', bId)
+  if (aId || bId) {
+    // 只有一份有证件号：靠姓名合并，并把证件号补进同一人
+    const aName = a.fields.name?.[0]?.value || a.name
+    const bName = b.fields.name?.[0]?.value || b.name
+    return keyOf('name', aName) === keyOf('name', bName)
+  }
+  return normalize(a.id) === normalize(b.id)
+    || normalize(a.name) === normalize(b.name)
+}
+
+/** 多份文档的结果合并：同人只保留一条，冲突按合并后的全部取值重新判定 */
+export function mergeResults(results: ExtractResult[]): ExtractResult {
+  const persons: ExtractedPerson[] = []
+  for (const r of results) {
+    for (const p of r.persons) {
+      const hit = persons.find((x) => sameIdentity(x, p))
+      if (hit) {
+        mergeFieldValues(hit.fields, p.fields)
+        for (const role of p.roles) if (!hit.roles.includes(role)) hit.roles.push(role)
+        for (const w of p.where) if (!hit.where.includes(w)) hit.where.push(w)
+        for (const d of p.documents) if (!hit.documents.includes(d)) hit.documents.push(d)
+        hit.occurrences += p.occurrences
+      } else {
+        persons.push({
+          ...p,
+          fields: Object.fromEntries(Object.entries(p.fields).map(([k, vs]) => [k, vs.map((v) => ({ ...v, where: [...v.where] }))])),
+          roles: [...p.roles], where: [...p.where], documents: [...p.documents],
+        })
+      }
+    }
+  }
+  // 跨文档合并后也可能出现「当事人 + 原告」：保留更具体的身份
+  for (const p of persons) {
+    if (p.roles.length <= 1) continue
+    const specific = p.roles.filter((r) => r !== '当事人')
+    if (specific.length) p.roles.splice(0, p.roles.length, ...specific)
+  }
+  const factMap = new Map<string, CaseFact>()
+  for (const r of results) {
+    for (const f of r.facts) {
+      const hit = factMap.get(f.key)
+      if (hit) mergeFieldValues({ [f.key]: hit.values }, { [f.key]: f.values })
+      else factMap.set(f.key, { key: f.key, label: f.label, values: f.values.map((v) => ({ ...v, where: [...v.where] })) })
+    }
+  }
+  const facts = [...factMap.values()]
+  // 人员冲突按合并后的全部取值重新判定（同一人跨文档也值得提示）；
+  // 案件要素只汇总各文档「内部」的冲突，不把不同案件的要素放一起比对。
+  const caseConflicts = results.flatMap((r) => r.conflicts.filter((c) => c.scope === 'case'))
+  const conflicts = [...detectPersonConflicts(persons), ...caseConflicts]
+  return {
+    persons, facts, conflicts,
+    recordCount: results.reduce((n, r) => n + r.recordCount, 0),
+    deduped: results.reduce((n, r) => n + r.deduped, 0) + Math.max(0, results.reduce((n, r) => n + r.persons.length, 0) - persons.length),
+  }
+}
+
+/* ---------------- CSV 导出 ---------------- */
+
+function uniqueValues(values: string[]): string[] {
+  return [...new Set(values.filter(Boolean))]
+}
+
+/**
+ * Excel 打开 CSV 时会把身份证号、手机号转科学计数法，把中文日期转成日期序列
+ * （列窄就显示 ########）。给这些值加前导制表符强制按文本导入；
+ * 同时挡住 = + - @ 开头的公式注入。
+ */
+function csvCell(v: string): string {
+  const raw = String(v ?? '')
+  let out = /^[=+\-@]/.test(raw) ? `'${raw}` : raw
+  const shouldForceText = /^[\d\s,，.+-]{6,}$/.test(raw)
+    || /^\d{4}\s*年\s*\d{1,2}\s*月/.test(raw)
+    || /^\d{4}-\d{1,2}-\d{1,2}/.test(raw)
+    || /^[=+\-@]/.test(raw)
+  if (shouldForceText) out = `\t${out}`
+  return `"${out.replace(/"/g, '""')}"`
+}
+
+function padRow(row: string[], width: number): string[] {
+  return [...row, ...Array(Math.max(0, width - row.length)).fill('')]
+}
+
+function conflictDetail(c: Conflict): string {
+  return c.values
+    .map((v) => `${v.value}（${uniqueValues(v.where).join('；')}）`)
+    .join(' vs ')
+}
+
+/**
+ * 生成一份可直接用 Excel 打开的用户信息 CSV：
+ *  - 第一张表：每位人员一行，列从所有识别到的字段动态生成；
+ *  - 附带出现文档、出现位置、冲突项及冲突各取值出处；
+ *  - 末尾附案件要素核对表：按「文档 × 要素」逐行输出，各文档单独核对前后表述。
+ */
+export function buildUserInfoCsv(result: ExtractResult): string {
+  const fieldKeys = uniqueValues(result.persons.flatMap((p) => Object.keys(p.fields)))
+    .filter((k) => k !== 'name')
+    .sort((a, b) => {
+      const ai = PERSON_FIELD_ORDER.indexOf(a), bi = PERSON_FIELD_ORDER.indexOf(b)
+      const ao = ai < 0 ? 999 : ai, bo = bi < 0 ? 999 : bi
+      return ao - bo || a.localeCompare(b)
+    })
+  const head = [
+    '姓名', '身份', '出现文档',
+    ...fieldKeys.map((k) => FIELD_LABELS[k] || k),
+    '出现处数', '出现位置', '冲突项', '冲突详情',
+  ]
+  const lines: string[] = [head.map(csvCell).join(',')]
+
+  for (const p of result.persons) {
+    const conflicts = result.conflicts.filter((c) => c.subject === p.name)
+    const conflictKeys = Object.entries(p.fields)
+      .filter(([key, vals]) => hasConflict(key, vals))
+      .map(([key]) => FIELD_LABELS[key] || key)
+    const detail = conflicts.map((c) => `${c.field}：${conflictDetail(c)}`).join('；')
+    lines.push([
+      p.name, p.roles.join(' / '), p.documents.join('、'),
+      ...fieldKeys.map((k) => (p.fields[k] ?? []).map((v) => v.value).join(' / ')),
+      String(p.occurrences), uniqueValues(p.where).join('；'),
+      conflictKeys.join('、'), detail,
+    ].map(csvCell).join(','))
+  }
+
+  if (result.facts.length) {
+    lines.push(padRow([], head.length).map(csvCell).join(','))
+    lines.push(padRow(['案件要素核对（按文档）', '文档', '取值', '该文档内是否冲突', '冲突详情', '出处'], head.length).map(csvCell).join(','))
+    for (const f of result.facts) {
+      const docs = uniqueValues(f.values.flatMap((v) => v.where.map(sourceOf)))
+      for (const doc of docs) {
+        const values = f.values.filter((v) => v.where.some((w) => sourceOf(w) === doc))
+        const whereIn = uniqueValues(values.flatMap((v) => v.where.filter((w) => sourceOf(w) === doc)))
+        const c = result.conflicts.find((x) => x.scope === 'case' && x.field === f.label && x.documents.includes(doc))
+        lines.push(padRow([
+          f.label, doc,
+          values.map((v) => v.value).join(' / '),
+          c ? '是' : '否',
+          c ? conflictDetail(c) : '',
+          whereIn.join('；'),
+        ], head.length).map(csvCell).join(','))
+      }
+    }
+  }
+
+  return '\uFEFF' + lines.join('\r\n') + '\r\n'
+}
+
+/* ---------------- 人员信息批量替换 ---------------- */
+
+export interface TextReplacement { from: string; to: string }
+
+/** 界面里一行「人员 × 字段」的替换候选；target / enabled 由界面维护 */
+export interface ReplacementRow {
+  id: string
+  personId: string
+  person: string
+  roles: string
+  key: string
+  label: string
+  /** 不同取值，按出现次数降序（首选值排第一） */
+  values: string[]
+  conflict: boolean
+  /** 这些取值在全部源文档纯文本中的出现次数，仅作提示 */
+  hits: number
+  target: string
+  enabled: boolean
+}
+
+/** 脱敏占位符用短名，避免 〔经常居住地1〕 这类冗长编码 */
+const PLACEHOLDER_LABELS: Record<string, string> = {
+  name: '姓名', id: '证件号', phone: '电话', deliveryPhone: '送达电话',
+  address: '地址', residence: '居住地', deliveryAddress: '送达地址',
+  recipient: '收件人', birth: '出生日期', workUnit: '工作单位',
+  employer: '所在单位', position: '职务', idType: '证件类型',
+}
+
+/** 生成 〔姓名1〕〔证件号1〕…；性别 / 民族信息量低，默认不参与批量替换 */
+export function placeholderFor(key: string, label: string, index: number): string {
+  if (key === 'sex' || key === 'nation') return ''
+  return `〔${PLACEHOLDER_LABELS[key] || label || key}${index}〕`
+}
+
+/**
+ * 从合并后的人员结果生成替换行：
+ *  - 姓名本身也是一行（脱敏时最常用）；
+ *  - 按稳定字段顺序排列，姓名置顶；
+ *  - values 按在全部文档中的出现次数降序，「采用首选值」直接用第一个。
+ */
+export function buildReplacementRows(persons: ExtractedPerson[], texts: string[] = []): ReplacementRow[] {
+  const whole = texts.join('\n')
+  const countOf = (v: string): number => {
+    if (!v || !whole) return 0
+    let n = 0, at = 0
+    while ((at = whole.indexOf(v, at)) >= 0) { n++; at += v.length }
+    return n
+  }
+  const orderOf = (key: string): number => {
+    const i = PERSON_FIELD_ORDER.indexOf(key)
+    return i < 0 ? 999 : i
+  }
+  const rows: ReplacementRow[] = []
+  for (const p of persons) {
+    const entries: Array<[string, FieldValue[]]> = [
+      ['name', [{ value: p.name, where: p.where }]],
+      ...Object.entries(p.fields).filter(([key]) => key !== 'name'),
+    ]
+    entries.sort(([a], [b]) => {
+      const an = a === 'name' ? -1 : 0, bn = b === 'name' ? -1 : 0
+      return an - bn || orderOf(a) - orderOf(b) || a.localeCompare(b)
+    })
+    for (const [key, vals] of entries) {
+      const counts = new Map<string, number>()
+      for (const v of vals) {
+        const value = String(v.value || '').trim()
+        if (!value) continue
+        counts.set(value, (counts.get(value) || 0) + v.where.length)
+      }
+      const values = [...counts.entries()].sort((a, b) => b[1] - a[1]).map(([value]) => value)
+      if (!values.length) continue
+      rows.push({
+        id: `${p.id}::${key}`,
+        personId: p.id, person: p.name, roles: p.roles.join(' / '),
+        key, label: FIELD_LABELS[key] || key, values,
+        conflict: hasConflict(key, vals),
+        hits: values.reduce((n, value) => n + countOf(value), 0),
+        target: '', enabled: true,
+      })
+    }
+  }
+  return rows
+}
+
+/**
+ * 把勾选并填了目标值的行转成 from→to 对照。
+ * 同一原文取值只保留第一组映射（例如姓名同时出现在「姓名 / 收件人」两行），
+ * 避免先后顺序造成替换结果不确定；长串优先，防止短串先改掉导致长串失配。
+ */
+export function replacementPairs(rows: ReplacementRow[]): TextReplacement[] {
+  const seen = new Set<string>()
+  const pairs: TextReplacement[] = []
+  for (const r of rows) {
+    if (!r.enabled) continue
+    const to = r.target.trim()
+    if (!to) continue
+    for (const from of r.values) {
+      if (!from || from === to || seen.has(from)) continue
+      seen.add(from)
+      pairs.push({ from, to })
+    }
+  }
+  return pairs.sort((a, b) => b.from.length - a.from.length)
+}
+
+/** 纯文本批量替换（与 docx 管道同口径：长串优先、跳过空串与自替换） */
+export function applyTextReplacements(text: string, pairs: TextReplacement[]): { text: string; count: number } {
+  let out = String(text || '')
+  let count = 0
+  for (const p of pairs) {
+    if (!p.from || p.from === p.to) continue
+    let at = 0
+    for (;;) {
+      const idx = out.indexOf(p.from, at)
+      if (idx < 0) break
+      out = out.slice(0, idx) + p.to + out.slice(idx + p.from.length)
+      count++
+      // 跳过已写入的目标串，避免目标串包含原串时死循环；
+      // 删除式替换（to 为空）时停在 idx，后面的文本已前移，继续找下一处。
+      at = idx + p.to.length
+    }
+  }
+  return { text: out, count }
+}

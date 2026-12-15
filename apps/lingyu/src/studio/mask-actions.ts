@@ -9,7 +9,7 @@ import { emit } from '@tauri-apps/api/event'
 import {
   Store, detect, collectEntities, maskFile, restoreFile, redactPdfFile,
   maskDocxTextsFile, restoreDocxCodesFile, redactPdfRectsFile, replaceDocxTextFile,
-  countCodes, workDir,
+  countCodes, workDir, LEGACY_EXTS,
   basename, dirname, join, extOf, TYPE_LABEL,
 } from '@lingyu/mask-core'
 import { EVENT, type DocIR } from '@lingyu/shared'
@@ -202,14 +202,21 @@ function stableHash(text: string): string {
   return (h >>> 0).toString(16).padStart(8, '0')
 }
 
-/** 工作副本固定路径：应用工作目录 / 原文件名__路径哈希.扩展名 */
+/** 工作副本固定路径：应用工作目录 / 原文件名__路径哈希.扩展名
+ * 老式 .doc/.dot 的屏蔽产物是 OOXML，扩展名统一落 .docx，避免「.doc 里装着 docx」。 */
 async function workPathFor(src: string): Promise<string> {
   const dir = await workDirPath()
-  const ext = extOf(src)
+  const rawExt = extOf(src)
+  const ext = LEGACY_EXTS.has(rawExt) ? 'docx' : rawExt
   const name = basename(src)
-  const stem = ext ? name.slice(0, name.length - ext.length - 1) : name
+  const stem = rawExt ? name.slice(0, name.length - rawExt.length - 1) : name
   const hash = stableHash(src.replace(/\//g, '\\').toLowerCase())
   return join(dir, `${stem}__${hash}${ext ? '.' + ext : ''}`)
+}
+
+/** docx 级操作要解压 OOXML；老式 .doc 必须读 Word COM 转出的副本，否则 zip 解析失败 */
+function readableDocxPath(doc: DocIR): string {
+  return doc.renderPath || doc.sourcePath || ''
 }
 
 /**
@@ -266,7 +273,7 @@ export async function maskCurrentDoc(doc: DocIR, target: string): Promise<MaskOu
   try {
     const r = isPdf
       ? await redactPdfFile(src, maskStore.vault, maskStore.settings.toggles, out, pdfRedactOpts())
-      : await maskFile(src, maskStore.vault, maskStore.settings.toggles, out, undefined, {
+      : await maskFile(readableDocxPath(doc), maskStore.vault, maskStore.settings.toggles, out, undefined, {
           strictResidual: !!maskStore.settings.strictResidual,
           maskStyle: maskStore.settings.maskStyle,
         })
@@ -309,7 +316,7 @@ export async function restoreCurrentDoc(doc: DocIR, target: string): Promise<Mas
   if (!target) return { ok: false, message: '无法确定产物路径' }
   const out = target
   try {
-    const r = await restoreFile(src, maskStore.vault, out)
+    const r = await restoreFile(readableDocxPath(doc), maskStore.vault, out)
     if (!r.ok) return { ok: false, message: skipMessage(r), skipped: r.skipped }
     const missing = r.missing?.length ?? 0
     return {
@@ -350,7 +357,7 @@ export async function maskTextsDocx(doc: DocIR, texts: MaskTarget[], target: str
   if (!clean.length) return { ok: false, message: '请先输入要屏蔽的字段' }
   const out = target
   try {
-    const r = await maskDocxTextsFile(src, clean, maskStore.vault, maskStore.settings.toggles, out, {
+    const r = await maskDocxTextsFile(readableDocxPath(doc), clean, maskStore.vault, maskStore.settings.toggles, out, {
       maskStyle: maskStore.settings.maskStyle,
     })
     if (!r.ok) return { ok: false, message: skipMessage(r), skipped: r.skipped }
@@ -370,7 +377,7 @@ export async function restoreCodesDocx(doc: DocIR, codes: string[], target: stri
   if (!clean.length) return { ok: false, message: '请输入含〔类型·编码〕的屏蔽字段' }
   const out = target
   try {
-    const r = await restoreDocxCodesFile(src, clean, maskStore.vault, out)
+    const r = await restoreDocxCodesFile(readableDocxPath(doc), clean, maskStore.vault, out)
     if (!r.ok) return { ok: false, message: skipMessage(r), skipped: r.skipped }
     const missingCount = r.missing?.length ?? 0
     return {
@@ -395,7 +402,7 @@ export async function replaceTextsDocx(
   const needle = from.trim()
   if (!needle) return { ok: false, message: '请输入要查找的内容' }
   try {
-    const r = await replaceDocxTextFile(src, needle, to, target, opts)
+    const r = await replaceDocxTextFile(readableDocxPath(doc), needle, to, target, opts)
     if (!r.ok) return { ok: false, message: r.reason || '未找到要替换的文本', skipped: r.skipped }
     const out = r.maskedPath || target
     if (!(await isWorkFile(out))) {

@@ -77,11 +77,14 @@ fn main() {
         .manage(IndexState::default())
         .manage(commands::window::PillWatchState::default())
         .invoke_handler(tauri::generate_handler![
+            commands::ai::ai_chat,
+            commands::ai::ai_models,
             commands::files::file_read_bytes,
             commands::files::file_head,
             commands::files::file_read_text,
             commands::files::file_write_bytes,
             commands::files::file_write_text,
+            commands::files::file_write_temp,
             commands::files::file_stat,
             commands::files::file_exists,
             commands::files::file_delete_trash,
@@ -119,6 +122,7 @@ fn main() {
             commands::system::app_exit,
             commands::system::app_restart,
             commands::system::autostart_set,
+            commands::templates::builtin_templates,
             commands::window::pill_watch_state,
             commands::window::pill_watch_hold_if_cursor_in_zone,
             commands::bg::bg_pick,
@@ -156,7 +160,7 @@ fn main() {
                     for legacy in ["灵屿", "lingyu"] {
                         let _ = std::process::Command::new("reg")
                             .args(["delete", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", legacy, "/f"])
-                            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                            .creation_flags(0x0800_0000)
                             .status();
                     }
                 }
@@ -220,7 +224,7 @@ fn create_island_windows(app: &tauri::App) -> tauri::Result<()> {
     // visible:true 创建——tauri#14643：动态创建 visible:false 的窗口即使之后
     // show()，拖放事件也永远不到达；透明窗初始无内容不可见，不会闪窗。
     let pill_y = wa_y / scale + top_inset;
-    WebviewWindowBuilder::new(app, "pill", WebviewUrl::App("pill.html".into()))
+    let pill = WebviewWindowBuilder::new(app, "pill", WebviewUrl::App("pill.html".into()))
         .title("灵屿岛")
         .inner_size(pill_w, pill_h)
         .position(pill_x, pill_y)
@@ -234,6 +238,8 @@ fn create_island_windows(app: &tauri::App) -> tauri::Result<()> {
         .resizable(false)
         .visible(true)
         .build()?;
+    // 胶囊是辅助浮层，不该以「灵屿岛」出现在 Alt+Tab / 任务视图里
+    commands::window::exclude_from_task_switcher(&pill);
 
     // 面板：设计尺寸 560×700，胶囊下方（gap 4）。visible:true 创建后立即隐藏
     // （保证拖放事件绑定生效），初始页面为空透明，不会闪窗。
@@ -252,6 +258,7 @@ fn create_island_windows(app: &tauri::App) -> tauri::Result<()> {
         .visible(true)
         .accept_first_mouse(true)
         .build()?;
+    commands::window::exclude_from_task_switcher(&panel);
     let _ = panel.hide();
 
     Ok(())

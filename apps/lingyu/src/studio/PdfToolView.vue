@@ -14,19 +14,21 @@ import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMoun
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { save } from '@tauri-apps/plugin-dialog'
 import {
-  AlertCircle, ArrowLeft, ArrowRight, Check, Eye, FoldVertical, ImagePlus, Layers,
-  Minus, Plus, RotateCcw, RotateCw, Trash2, UnfoldVertical, UploadCloud, Wand2, Wrench, X,
+  AlertCircle, ArrowLeft, ArrowRight, Eye, FoldVertical, ImagePlus, Layers,
+  Minus, Plus, RotateCcw, RotateCw, Trash2, UnfoldVertical, Wand2, Wrench, X,
 } from 'lucide-vue-next'
+import { collectDropped, foldersNotice, listNames, extOfName } from './dropFiles'
 import { pdfjs } from '@lingyu/engine'
 import {
-  buildPagesPdf, cmToPt, inspectPdf, pageVisualSize, planPdfLayout, readBytes, writeBytes,
-  type PagePdfItem, type PdfFit, type PdfLayoutOptions, type PdfOrientation,
+  buildPagesPdf, bytesToBase64, cmToPt, inspectPdf, ocrAvailable, ocrRecognize,
+  pageVisualSize, planPdfLayout, readBytes, writeBytes,
+  type OcrTextLayer, type PagePdfItem, type PdfFit, type PdfLayoutOptions, type PdfOrientation,
   type PdfPaperSize, type PdfPerSheet,
 } from '@lingyu/mask-core'
 
 type PdfDocumentProxy = Awaited<ReturnType<typeof pdfjs.getDocument>['promise']>
 
-type PageKind = 'image' | 'pdf'
+type PageKind = 'image' | 'pdf' | 'blank'
 type ItemStatus = 'loading' | 'ready' | 'error'
 
 interface PageItem {
@@ -59,6 +61,10 @@ interface PageItem {
   pageIndex: number
   /** 所属册 id：同一册的连续页面可收起为一张叠放卡（整册拖动 / 展开） */
   booklet?: string
+  /** 空白页：作为真实页面参与排版 / 导出，保证奇数页调整准确 */
+  blank?: boolean
+  /** 经文字层识别为「大标题页」，用于补空白使标题页落在奇数页 */
+  bigTitle?: boolean
 }
 
 interface PdfSource {
@@ -101,6 +107,8 @@ const options = reactive({
   marginCm: 0,
 })
 const quality = ref(0.9)
+/** 双层 PDF：图像层下方叠加不可见 OCR 文字，导出后可搜索/复制文字 */
+const dualLayer = ref(false)
 
 const dragActive = ref(false)
 const thumbLevel = ref<ThumbLevel>('standard')
@@ -114,6 +122,7 @@ const dropIndex = ref<number | null>(null)
 /** 收起的册 id 集合：收起后整册叠放为一张卡，可展开 */
 const collapsedBooklets = ref(new Set<string>())
 const busy = ref(false)
+const busyLabel = ref('正在生成 PDF…')
 const notice = ref<{ text: string; kind: 'ok' | 'error' } | null>(null)
 /** 混合添加入口：一个文件选择器同时收图片与 PDF */
 const mixedInput = ref<HTMLInputElement | null>(null)
@@ -135,9 +144,15 @@ let suppressClick = false
 
 const imageCount = computed(() => items.value.filter((item) => item.kind === 'image').length)
 const pdfCount = computed(() => items.value.filter((item) => item.kind === 'pdf').length)
+const blankCount = computed(() => items.value.filter((item) => item.kind === 'blank').length)
+const titleCount = computed(() => items.value.filter((item) => item.bigTitle).length)
 const selectedItems = computed(() => items.value.filter((item) => item.selected))
 const selectedCount = computed(() => selectedItems.value.length)
 const allSelected = computed(() => items.value.length > 0 && selectedCount.value === items.value.length)
+/**
+ * 导出 / 预览目标：始终是列表全部页面（效果预览与「生成并保存 PDF」保持原行为）。
+ * 勾选只用于旋转、移动、删除等整理操作，以及顶栏单独的「下载所选页」。
+ */
 const exportItems = computed(() => items.value)
 const exportReady = computed(() => exportItems.value.filter((item) => item.status === 'ready'))
 const totalSize = computed(() => items.value.reduce((sum, item) => sum + item.size, 0))
@@ -162,6 +177,9 @@ const itemCount = computed(() => items.value.length)
 /** 导出与效果预览共用的最终页面列表（保证预览与导出完全一致） */
 const readyItems = computed(() => exportItems.value.filter((item) => item.status === 'ready' && (item.kind === 'pdf' || item.bytes)))
 const exportList = computed(() => readyItems.value.map(toPdfItem).filter((item): item is PagePdfItem => !!item))
+/** 顶栏「下载所选页」专用：只取已勾选且已就绪的页面，顺序沿用列表顺序 */
+const selectedReady = computed(() => selectedItems.value.filter((item) => item.status === 'ready' && (item.kind === 'pdf' || item.bytes)))
+const canExportSelected = computed(() => !busy.value && selectedReady.value.length > 0)
 
 /* ---------------- 成册（收起 / 展开） ---------------- */
 
@@ -288,12 +306,12 @@ function groupBySource(): void {
   const newBids: string[] = []
   let i = 0
   while (i < list.length) {
-    const isPdfRun = list[i]!.kind === 'pdf'
+    const runId = runSourceId(list[i]!)
+    const isPdfRun = !!runId
     let j = i
     while (j + 1 < list.length) {
-      const cur = list[j]!
       const next = list[j + 1]!
-      if (isPdfRun && next.kind === 'pdf' && next.sourceId === cur.sourceId) j++
+      if (isPdfRun && runSourceId(next) === runId) j++
       else if (!isPdfRun && next.kind === 'image') j++
       else break
     }
@@ -412,6 +430,7 @@ function srcHeight(source: ThumbSource): number {
 }
 
 function itemLabel(item: PageItem): string {
+  if (item.kind === 'blank') return '空白页'
   return item.kind === 'image' ? item.name : `第 ${item.pageIndex + 1} 页`
 }
 
@@ -473,6 +492,175 @@ function destroySource(source: PdfSource): void {
   if (!source.doc) return
   try { void source.doc.destroy() } catch { /* 忽略销毁失败 */ }
   source.doc = null
+}
+
+/* ---------------- 空白页 / 大标题奇数页 ---------------- */
+
+let blankBytesCache: Uint8Array | null = null
+let blankCanvasCache: HTMLCanvasElement | null = null
+
+/** 纯白 A4 页：作为真实图片页参与排版 / 预览 / 导出，保证空白页不会被漏掉 */
+function blankAssets(): { bytes: Uint8Array; canvas: HTMLCanvasElement } {
+  if (blankBytesCache && blankCanvasCache) return { bytes: blankBytesCache, canvas: blankCanvasCache }
+  const canvas = document.createElement('canvas')
+  canvas.width = 595
+  canvas.height = 842
+  const ctx = canvas.getContext('2d')
+  if (ctx) { ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, canvas.width, canvas.height) }
+  const dataUrl = canvas.toDataURL('image/png')
+  const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1)
+  const binary = atob(base64)
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+  blankBytesCache = bytes
+  blankCanvasCache = canvas
+  return { bytes, canvas }
+}
+
+function makeBlankItem(sourceId = '', sourceName = ''): PageItem {
+  const { bytes, canvas } = blankAssets()
+  const item: PageItem = {
+    id: uid(), kind: 'blank', name: '空白页', rotation: 0, baseRotation: 0,
+    status: 'ready', error: '', selected: false, width: 595, height: 842,
+    bytes, format: 'png', srcBytes: null, srcFormat: 'png', enhanced: false,
+    size: bytes.byteLength, url: '', thumbReady: true,
+    sourceId, sourceName, pageIndex: 0, blank: true,
+  }
+  thumbCache.set(item.id, canvas)
+  return item
+}
+
+/** 页面所属来源 id：PDF 页与已继承来源的空白页参与「按来源成册」 */
+function runSourceId(item: PageItem): string {
+  if (item.kind === 'pdf') return item.sourceId
+  if (item.kind === 'blank' && item.sourceId) return item.sourceId
+  return ''
+}
+
+/** 插入位置前后同属一份文档时，空白页继承该来源（否则留空独立） */
+function inheritedSourceAt(list: PageItem[], at: number): { sourceId: string; sourceName: string } {
+  const before = list[at - 1]
+  const after = list[at]
+  if (!before || !after) return { sourceId: '', sourceName: '' }
+  const beforeId = runSourceId(before)
+  const afterId = runSourceId(after)
+  if (!beforeId || beforeId !== afterId) return { sourceId: '', sourceName: '' }
+  return { sourceId: beforeId, sourceName: before.sourceName || after.sourceName }
+}
+
+/** 手动插入空白页：插到最后一个选中页之后；未选中则追加到末尾 */
+function insertBlankPage(): void {
+  const at = anchorIndex()
+  const source = inheritedSourceAt(items.value, at)
+  insertItem(makeBlankItem(source.sourceId, source.sourceName), at)
+  void nextTick(() => { void renderAllThumbs() })
+  showNotice(`已在第 ${at + 1} 页位置插入空白页${source.sourceId ? '（归入前后同一文档）' : ''}`)
+}
+
+interface TitleRow {
+  text: string
+  baseline: number
+  height: number
+  left: number
+  right: number
+  top: number
+}
+
+interface PdfTextLike {
+  str?: string
+  transform?: number[]
+  width?: number
+  height?: number
+}
+
+/** 从 PDF 文字层识别「大标题页」：页上方居中、字号明显大于正文的短文本 */
+async function detectBigTitles(): Promise<void> {
+  if (!items.value.length) {
+    showNotice('请先添加页面', 'error')
+    return
+  }
+  for (const item of items.value) item.bigTitle = false
+  let found = 0
+  for (const item of items.value) {
+    if (item.kind !== 'pdf' || item.status !== 'ready') continue
+    const source = pdfSources.get(item.sourceId)
+    if (!source) continue
+    try {
+      const doc = await ensurePdfDoc(source)
+      if (item.pageIndex + 1 > doc.numPages) continue
+      const page = await doc.getPage(item.pageIndex + 1)
+      const view = page.view
+      const pageWidth = Math.max(1, view[2] - view[0])
+      const pageHeight = Math.max(1, view[3] - view[1])
+      const tc = await page.getTextContent()
+      const rows: TitleRow[] = []
+      for (const raw of (tc.items as unknown as PdfTextLike[])) {
+        const str = (raw.str ?? '').trim()
+        if (!str) continue
+        const tr = raw.transform ?? []
+        const x = Number(tr[4]) || 0
+        const baseline = Number(tr[5]) || 0
+        const h = Math.hypot(Number(tr[2]) || 0, Number(tr[3]) || 0) || Number(raw.height) || 12
+        const w = Math.max(1, Number(raw.width) || Math.hypot(Number(tr[0]) || 0, Number(tr[1]) || 0) * str.length)
+        let row = rows.find((candidate) => Math.abs(candidate.baseline - baseline) <= Math.max(2, h * 0.4))
+        if (!row) {
+          row = { text: '', baseline, height: h, left: x, right: x, top: 0 }
+          rows.push(row)
+        }
+        row.text += str
+        row.left = Math.min(row.left, x)
+        row.right = Math.max(row.right, x + w)
+        row.height = Math.max(row.height, h)
+        row.top = Math.max(0, pageHeight - baseline - row.height)
+      }
+      if (!rows.length) continue
+      const heights = rows.map((row) => row.height).filter((h) => h > 0).sort((a, b) => a - b)
+      const median = heights[Math.floor(heights.length / 2)] ?? 12
+      const isTitle = rows.some((row) => {
+        const text = row.text.replace(/\s+/g, '')
+        if (text.length < 2 || text.length > 30) return false
+        if (row.top > pageHeight * 0.34) return false
+        if (row.height < Math.max(14, median * 1.35)) return false
+        const center = (row.left + row.right) / 2
+        if (Math.abs(center - pageWidth / 2) > pageWidth * 0.28) return false
+        if (/^\d[\d\-./:]*$/.test(text)) return false
+        return /[一-龥A-Za-z]{2,}/.test(text)
+      })
+      if (isTitle) { item.bigTitle = true; found++ }
+    } catch {
+      // 单页文字层读取失败不影响其余页面
+    }
+  }
+  showNotice(found
+    ? `已识别 ${found} 个大标题页（卡片左上角显示「标题」）`
+    : '未识别到大标题页：扫描件无文字层，暂无法自动判断')
+}
+
+/** 大标题页必须落在奇数页：偶数位的标题页前插一张空白页（插入后页码顺延） */
+function fillOddForTitles(): void {
+  const titles = items.value.filter((item) => item.bigTitle)
+  if (!titles.length) {
+    showNotice('请先识别或手动标记大标题页', 'error')
+    return
+  }
+  const next: PageItem[] = []
+  let added = 0
+  const original = items.value
+  for (let i = 0; i < original.length; i++) {
+    const item = original[i]!
+    const pageNumber = next.length + 1
+    if (item.bigTitle && pageNumber % 2 === 0) {
+      const source = inheritedSourceAt(original, i)
+      next.push(makeBlankItem(source.sourceId, source.sourceName))
+      added++
+    }
+    next.push(item)
+  }
+  items.value = next
+  void nextTick(() => { void renderAllThumbs() })
+  showNotice(added
+    ? `已在 ${added} 个标题页前补入空白页，标题页均为奇数页`
+    : '标题页已全部位于奇数页，无需补空白')
 }
 
 /* ---------------- 选择与批量操作 ---------------- */
@@ -1389,10 +1577,19 @@ function onMixedChange(event: Event): void {
   if (files.length) void addFiles(files)
 }
 
-async function addFiles(files: File[]): Promise<void> {
-  const accepted = files.filter((file) => isImageFile(file.name, file.type) || isPdfName(file.name))
+async function addFiles(files: File[], folders: string[] = []): Promise<void> {
+  const rejected = files.filter((file) => !(isImageFile(file.name, file.type) || isPdfName(file.name)))
+  const empties = files.filter((file) => file.size === 0 && (isImageFile(file.name, file.type) || isPdfName(file.name)))
+  const accepted = files.filter(
+    (file) => (isImageFile(file.name, file.type) || isPdfName(file.name)) && file.size > 0,
+  )
+  if (rejected.length) {
+    showNotice(`不支持的文件：${listNames(rejected.map((f) => f.name))}（仅支持图片与 PDF）`, 'error')
+  } else if (empties.length) {
+    showNotice(`文件是空的，无法载入：${listNames(empties.map((f) => f.name))}`, 'error')
+  }
   if (!accepted.length) {
-    showNotice('请选择图片或 PDF 文件', 'error')
+    if (folders.length) showNotice(foldersNotice(folders), 'error')
     return
   }
   let at = anchorIndex()
@@ -1405,20 +1602,26 @@ async function addFiles(files: File[]): Promise<void> {
       showNotice(`${file.name}：${error instanceof Error ? error.message : String(error)}`, 'error')
     }
   }
+  // 文件夹问题优先于「已添加」提示
+  if (folders.length) showNotice(foldersNotice(folders), 'error')
 }
 
 async function addPaths(paths: string[]): Promise<void> {
+  const bad: string[] = []
   let at = anchorIndex()
   for (const path of paths) {
     const name = nameFromPath(path)
+    if (!isPdfName(name) && !IMAGE_EXTS.includes(extOfName(name))) { bad.push(name); continue }
     try {
       const bytes = await readBytes(path)
+      if (!bytes.length) { showNotice(`文件是空的，无法载入：${name}`, 'error'); continue }
       if (isPdfName(name)) at = await addPdf(name, bytes, at)
-      else if (IMAGE_EXTS.includes(extOf(name))) at = await addImage(name, bytes, mimeOf(name), at)
+      else at = await addImage(name, bytes, mimeOf(name), at)
     } catch (error) {
       showNotice(`${name}：${error instanceof Error ? error.message : String(error)}`, 'error')
     }
   }
+  if (bad.length) showNotice(`不支持的文件：${listNames(bad)}（仅支持图片与 PDF）`, 'error')
 }
 
 /* ---------------- 拖放事件 ---------------- */
@@ -1437,8 +1640,12 @@ function onDrop(event: DragEvent): void {
   event.preventDefault()
   event.stopPropagation()
   dragActive.value = false
-  const files = Array.from(event.dataTransfer?.files ?? [])
-  if (files.length) void addFiles(files)
+  const { files, folders } = collectDropped(event.dataTransfer)
+  if (!files.length) {
+    showNotice(folders.length ? foldersNotice(folders) : '没有拖入文件，请把图片或 PDF 拖到窗口内容区', 'error')
+    return
+  }
+  void addFiles(files, folders)
 }
 
 function onRootDragOver(): void {
@@ -1447,8 +1654,8 @@ function onRootDragOver(): void {
 
 function onRootDrop(event: DragEvent): void {
   if (draggingId.value !== null) return
-  const files = Array.from(event.dataTransfer?.files ?? [])
-  if (files.length) onDrop(event)
+  // 列表态也走 onDrop：统一文件夹 / 非法格式的提示
+  onDrop(event)
   dragActive.value = false
 }
 
@@ -1506,15 +1713,15 @@ function onCardDragEnd(): void {
 
 /* ---------------- 导出 ---------------- */
 
-function defaultName(): string {
+function defaultName(list: PageItem[] = exportItems.value, suffix = ''): string {
   let base = ''
-  const pdfItem = exportItems.value.find((item) => item.kind === 'pdf')
+  const pdfItem = list.find((item) => item.kind === 'pdf')
   if (pdfItem) base = pdfItem.sourceName.replace(/\.[^.]+$/, '')
-  else if (exportItems.value.length === 1) base = exportItems.value[0].name.replace(/\.[^.]+$/, '')
+  else if (list.length === 1) base = list[0].name.replace(/\.[^.]+$/, '')
   const d = new Date()
   const pad = (n: number) => String(n).padStart(2, '0')
   const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}`
-  return `${base || 'PDF工具'}-${stamp}.pdf`
+  return `${base || 'PDF工具'}${suffix ? `-${suffix}` : ''}-${stamp}.pdf`
 }
 
 async function savePdf(name: string, bytes: Uint8Array): Promise<string> {
@@ -1541,6 +1748,13 @@ async function savePdf(name: string, bytes: Uint8Array): Promise<string> {
 
 function toPdfItem(item: PageItem): PagePdfItem | null {
   if (item.status !== 'ready') return null
+  if (item.kind === 'blank') {
+    if (!item.bytes) return null
+    return {
+      kind: 'image', width: item.width, height: item.height, rotation: item.rotation,
+      image: { bytes: item.bytes, format: item.format, pixelWidth: item.width, pixelHeight: item.height },
+    }
+  }
   if (item.kind === 'pdf') {
     return {
       kind: 'pdf', width: item.width, height: item.height,
@@ -1555,14 +1769,122 @@ function toPdfItem(item: PageItem): PagePdfItem | null {
   }
 }
 
-async function exportPdf(): Promise<void> {
-  if (!canExport.value) return
+/**
+ * 把 pdf.js 渲染位图（已按 /Rotate 旋转）上的 OCR 框映射回 PDF 原始页坐标。
+ * 导出时 buildPagesPdf 以原始页尺寸 + /Rotate 摆放，文字层必须用同一坐标系才能对齐。
+ */
+function renderedBoxToRaw(
+  box: { x1: number; y1: number; x2: number; y2: number },
+  renderW: number, renderH: number,
+  rawW: number, rawH: number,
+  rotation: number,
+): { x1: number; y1: number; x2: number; y2: number } {
+  const r = ((rotation % 360) + 360) % 360
+  const conv = (vx: number, vy: number): [number, number] => {
+    // 先按渲染位图尺寸归一到「可视页」像素，再按 /Rotate 逆变换回原始页像素
+    const vw = r === 90 || r === 270 ? rawH : rawW
+    const vh = r === 90 || r === 270 ? rawW : rawH
+    const x = (vx / renderW) * vw
+    const y = (vy / renderH) * vh
+    if (r === 90) return [y, rawH - x]
+    if (r === 180) return [rawW - x, rawH - y]
+    if (r === 270) return [rawW - y, x]
+    return [x, y]
+  }
+  const pts = [
+    conv(box.x1, box.y1), conv(box.x2, box.y1),
+    conv(box.x2, box.y2), conv(box.x1, box.y2),
+  ]
+  return {
+    x1: Math.min(...pts.map((p) => p[0])), y1: Math.min(...pts.map((p) => p[1])),
+    x2: Math.max(...pts.map((p) => p[0])), y2: Math.max(...pts.map((p) => p[1])),
+  }
+}
+
+/**
+ * 为双层 PDF 逐页生成透明文字层：
+ *  - 图片页：直接对该页图片字节跑 OCR；
+ *  - PDF 页：pdf.js 渲染成位图再 OCR（栅格化仅用于识别，导出仍复用矢量页）。
+ * OCR 引擎不可用或单页无文字时跳过该页，不影响整份 PDF 导出。
+ */
+async function buildTextLayers(list: PagePdfItem[], live: PageItem[]): Promise<Array<OcrTextLayer | null>> {
+  const layers: Array<OcrTextLayer | null> = []
+  for (let i = 0; i < list.length; i++) {
+    if (disposed) break
+    const piece = list[i]!
+    const sourceItem = live[i]
+    let bytes: Uint8Array | null = null
+    let imageW = 0
+    let imageH = 0
+    let rotateBack = 0
+    try {
+      if (piece.kind === 'image' && piece.image) {
+        bytes = piece.image.bytes
+        imageW = piece.image.pixelWidth
+        imageH = piece.image.pixelHeight
+      } else if (piece.kind === 'pdf' && piece.pdf) {
+        const source = pdfSources.get(piece.pdf.sourceId)
+        if (!source) { layers.push(null); continue }
+        const doc = await ensurePdfDoc(source)
+        if (piece.pdf.pageIndex + 1 > doc.numPages) { layers.push(null); continue }
+        const page = await doc.getPage(piece.pdf.pageIndex + 1)
+        const base = page.getViewport({ scale: 1 })
+        const scale = Math.min(2.4, 2400 / Math.max(1, base.width, base.height))
+        const viewport = page.getViewport({ scale })
+        const canvas = document.createElement('canvas')
+        canvas.width = Math.max(1, Math.ceil(viewport.width))
+        canvas.height = Math.max(1, Math.ceil(viewport.height))
+        const ctx = canvas.getContext('2d')
+        if (!ctx) { layers.push(null); continue }
+        await page.render({ canvasContext: ctx, viewport }).promise
+        const dataUrl = canvas.toDataURL('image/png')
+        const binary = atob(dataUrl.slice(dataUrl.indexOf(',') + 1))
+        bytes = new Uint8Array(binary.length)
+        for (let b = 0; b < binary.length; b++) bytes[b] = binary.charCodeAt(b)
+        imageW = canvas.width
+        imageH = canvas.height
+        rotateBack = normalizeAngle(sourceItem.baseRotation)
+      }
+    } catch {
+      layers.push(null)
+      continue
+    }
+    if (!bytes || !imageW || !imageH || !sourceItem) { layers.push(null); continue }
+    try {
+      const res = await ocrRecognize(bytesToBase64(bytes))
+      const lines = res.code === 100
+        ? res.lines.filter((l) => !!l.text.trim()).map((l) => ({
+            text: l.text,
+            box: rotateBack && sourceItem
+              ? renderedBoxToRaw(l.box, imageW, imageH, sourceItem.width, sourceItem.height, rotateBack)
+              : l.box,
+          }))
+        : []
+      // 旋转过的 PDF 页：框已换回原始页坐标，imageW/H 也要用原始页尺寸
+      if (rotateBack && sourceItem) { imageW = sourceItem.width; imageH = sourceItem.height }
+      layers.push(lines.length ? { imageW, imageH, lines } : null)
+    } catch {
+      layers.push(null)
+    }
+  }
+  return layers
+}
+
+/** 生成并保存的公共流程：ready 决定本次输出哪些页，两条入口共用同一套导出设置 */
+async function runPdfExport(ready: PageItem[], filename: string): Promise<void> {
   busy.value = true
   try {
-    const list = exportList.value
+    const list = ready.map(toPdfItem).filter((item): item is PagePdfItem => !!item)
     if (!list.length) throw new Error('没有可导出的页面')
     const sources: Record<string, Uint8Array> = {}
     for (const [id, source] of pdfSources) sources[id] = source.bytes
+    let textLayers: Array<OcrTextLayer | null> | undefined
+    if (dualLayer.value) {
+      if (!await ocrAvailable()) throw new Error('未找到 RapidOCR 引擎，无法生成双层 PDF')
+      busyLabel.value = '正在识别文字层…'
+      textLayers = await buildTextLayers(list, ready)
+      busyLabel.value = '正在生成 PDF…'
+    }
     const result = await buildPagesPdf(list, sources, {
       paper: options.paper,
       orientation: options.orientation,
@@ -1570,17 +1892,34 @@ async function exportPdf(): Promise<void> {
       fit: options.fit,
       scalePercent: options.scalePercent,
       marginPt: marginPt.value,
+      textLayers,
     })
-    const target = await savePdf(defaultName(), result.bytes)
+    const target = await savePdf(filename, result.bytes)
+    const layerTip = dualLayer.value
+      ? `；透明文字层 ${textLayers?.filter(Boolean).length || 0}/${list.length} 页`
+      : ''
     showNotice(target
-      ? `${result.pages} 页已排到 ${result.sheets} 张纸上${target ? `；已保存到 ${target}` : ''}`
+      ? `${result.pages} 页已排到 ${result.sheets} 张纸上${layerTip}；已保存到 ${target}`
       : '已取消保存')
   } catch (error) {
     const text = error instanceof Error ? error.message : String(error)
     showNotice(`生成失败：${/encrypt/i.test(text) ? 'PDF 已加密，需先解除加密再导出' : text}`, 'error')
   } finally {
     busy.value = false
+    busyLabel.value = '正在生成 PDF…'
   }
+}
+
+/** 顶栏原有按钮：始终导出列表全部页面 */
+async function exportPdf(): Promise<void> {
+  if (!canExport.value) return
+  await runPdfExport(readyItems.value, defaultName())
+}
+
+/** 顶栏单独按钮：只下载勾选页，不影响全部浏览、效果预览与「生成并保存 PDF」 */
+async function exportSelectedPdf(): Promise<void> {
+  if (!canExportSelected.value) return
+  await runPdfExport(selectedReady.value, defaultName(selectedItems.value, '所选页'))
 }
 
 /* ---------------- 生命周期 ---------------- */
@@ -1641,8 +1980,8 @@ onBeforeUnmount(() => {
 
 /** 顶栏按钮直接调用：添加（图片 + PDF 合一）/ 清空 / 生成 PDF；状态供按钮禁用逻辑使用 */
 defineExpose({
-  openAddPicker, clearAll, exportPdf,
-  canExport, busy, itemCount,
+  openAddPicker, clearAll, exportPdf, exportSelectedPdf,
+  canExport, canExportSelected, selectedCount, busy, itemCount,
 })
 </script>
 
@@ -1658,20 +1997,21 @@ defineExpose({
       <section class="pt-main">
         <div
           v-if="!items.length"
-          class="pt-dropzone" :class="{ drag: dragActive }"
-          @click="openAddPicker" @dragover.prevent.stop="onDragOver" @dragleave="onDragLeave" @drop.prevent.stop="onDrop"
+          class="pt-empty" :class="{ drag: dragActive }"
+          @dragover.prevent.stop="onDragOver" @dragleave="onDragLeave" @drop.prevent.stop="onDrop"
         >
-          <div class="pt-drop-icon"><UploadCloud :size="26" /></div>
-          <strong>把图片或 PDF 拖到这里</strong>
-          <span>图片与 PDF 页面会统一成一条页面列表，可任意排序、旋转、删除，再输出新 PDF</span>
-          <div class="pt-drop-actions">
-            <button class="pt-btn" @click.stop="openAddPicker"><ImagePlus :size="14" /> 添加图片或 PDF</button>
+          <div class="pt-glyph"><Layers :size="34" /></div>
+          <strong>PDF 工具</strong>
+          <p>拖入图片 / PDF，或点击下方按钮添加</p>
+          <small>页面会统一成一条列表，可排序、旋转、删除，再输出新 PDF</small>
+          <div class="empty-actions">
+            <button class="primary" @click.stop="openAddPicker"><ImagePlus :size="15" /> 添加图片或 PDF</button>
           </div>
         </div>
 
         <template v-else>
           <div class="pt-list-head">
-            <span>页面列表 <b>{{ items.length }}</b> 页 · 图片 {{ imageCount }} · PDF {{ pdfCount }} · 输出 <b>{{ sheetCount }}</b> 张纸<template v-if="totalSize"> · {{ formatSize(totalSize) }}</template><template v-if="selectedCount"> · 已选 {{ selectedCount }} 页</template></span>
+            <span>页面列表 <b>{{ items.length }}</b> 页 · 图片 {{ imageCount }} · PDF {{ pdfCount }}<template v-if="blankCount"> · 空白 {{ blankCount }}</template> · 输出 <b>{{ sheetCount }}</b> 张纸<template v-if="totalSize"> · {{ formatSize(totalSize) }}</template><template v-if="selectedCount"> · 已选 {{ selectedCount }} 页</template></span>
             <div class="pt-head-right">
               <span class="pt-tip">拖动排序，点卡片选中</span>
               <div class="pt-zoom">
@@ -1742,22 +2082,22 @@ defineExpose({
                   </div>
                   <div class="pg-top">
                     <span class="pg-order" :class="{ on: block.item.selected }">{{ block.start + 1 }}</span>
-                    <span v-if="block.item.kind === 'pdf'" class="pg-kind">PDF</span>
+                    <button v-if="block.bookletHead && block.item.booklet" class="pg-fold-top"
+                      @click.stop="foldBooklet(block.item.booklet)"><FoldVertical :size="12" /></button>
+                    <span v-if="block.item.bigTitle" class="pg-kind on">标题</span>
+                    <span v-else-if="block.item.kind === 'blank'" class="pg-kind">空白</span>
+                    <span v-else-if="block.item.kind === 'pdf'" class="pg-kind">PDF</span>
                     <span v-else-if="block.item.enhanced" class="pg-kind on">已处理</span>
                   </div>
                   <button class="pg-remove" @click.stop="removeItem(block.item.id)"><Trash2 :size="14" /></button>
                   <!-- 文字浮层：压在缩略图底部 -->
                   <div class="pg-caption">
                     <span class="pg-name">{{ itemLabel(block.item) }}</span>
-                    <span class="pg-source">{{ block.item.kind === 'pdf' ? block.item.sourceName : '图片' }}</span>
+                    <span class="pg-source">{{ block.item.kind === 'pdf' ? block.item.sourceName : block.item.kind === 'blank' ? (block.item.sourceName ? `补页 · ${block.item.sourceName}` : '补页 · 奇数页用') : '图片' }}</span>
                   </div>
-                  <!-- 悬停浮层：册内首页多一个「收起」；左移 / 右移 分居两侧 -->
+                  <!-- 悬停浮层：中间仅保留左移 / 右移 -->
                   <div class="pg-actions" @click.stop>
                     <button :disabled="block.start === 0" @click.stop="moveItem(block.start, block.start - 1)"><ArrowLeft :size="14" /></button>
-                    <button
-                      v-if="block.bookletHead && block.item.booklet"
-                      @click.stop="foldBooklet(block.item.booklet)"
-                    ><FoldVertical :size="14" /></button>
                     <button :disabled="block.start === items.length - 1" @click.stop="moveItem(block.start, block.start + 1)"><ArrowRight :size="14" /></button>
                   </div>
                 </div>
@@ -1792,7 +2132,20 @@ defineExpose({
           <button @click="unfoldAll" :disabled="!collapsedBooklets.size"><UnfoldVertical :size="12" /> 一键展开</button>
           <button class="danger" @click="removeSelection" :disabled="!selectedCount"><Trash2 :size="12" /> 删除选中</button>
         </div>
-        <p class="pt-hint">同一文件的连续页、连续图片可收成册：整册拖动排序、整册选中旋转删除，点卡片上的「展开」恢复分页。导出与效果预览始终包含列表全部 {{ exportReady.length }} 页（选中只用于旋转、移动、删除等整理操作）。</p>
+        <p class="pt-hint">同一文件的连续页、连续图片可收成册：整册拖动排序、整册选中旋转删除，点卡片上的「展开」恢复分页。导出与效果预览始终包含列表全部 {{ exportReady.length }} 页（选中只用于旋转、移动、删除等整理操作）；只想输出勾选页时，用顶栏的「下载所选页」。</p>
+
+        <div class="pt-divider"></div>
+
+        <div class="pt-settings-head">
+          <h3>大标题 / 奇数页</h3>
+          <small class="pt-pick">{{ titleCount }} 个标题页</small>
+        </div>
+        <div class="pt-ops">
+          <button @click="detectBigTitles" :disabled="!items.length"><Wand2 :size="12" /> 识别大标题</button>
+          <button @click="insertBlankPage"><Plus :size="12" /> 插入空白页</button>
+          <button class="span-2" @click="fillOddForTitles" :disabled="!titleCount">标题页补空白（奇数页）</button>
+        </div>
+        <p class="pt-hint">「标题页补空白」会把处于偶数位的标题页前插一张空白页，使标题页落在奇数页（如第 2 页标题 → 前面补 1 页，标题变第 3 页），重复点击不会重复补页。识别依赖 PDF 文字层，识别出的页在卡片左上角显示「标题」；扫描件无文字层则无法识别。</p>
 
         <div class="pt-divider"></div>
 
@@ -1810,9 +2163,18 @@ defineExpose({
 
         <div class="pt-divider"></div>
 
+        <div class="pt-divider"></div>
+
         <label class="pt-field">
           <span>JPEG 质量 <b>{{ Math.round(quality * 100) }}%</b></span>
           <input v-model.number="quality" type="range" min="0.6" max="1" step="0.02" />
+        </label>
+
+        <label class="pt-dual">
+          <input v-model="dualLayer" type="checkbox" />
+          <span><strong>转为双层 PDF（可搜索文字）</strong>
+            <small>图像页下叠加不可见 OCR 文字层，生成后可搜索、复制文字；识别在本机逐页进行，会稍慢一些。</small>
+          </span>
         </label>
         <div class="pt-note">
           PDF 页以矢量方式复用（不是截图），只调整位置与大小，不重排文字；JPG / PNG 图片直嵌，其他格式按上面的质量转码。
@@ -1821,7 +2183,22 @@ defineExpose({
       </aside>
     </div>
 
-    <div v-if="dragActive" class="pt-drop-hint">松开即可添加到列表</div>
+    <!-- 拖入效果：一叠纸落下 -->
+    <div v-if="dragActive" class="pdf-drop">
+      <div class="pd-stack" aria-hidden="true">
+        <span class="pd-sheet s3"></span>
+        <span class="pd-sheet s2"></span>
+        <span class="pd-sheet s1">
+          <b>PDF</b>
+          <i></i><i></i><i></i>
+          <em class="pd-fold"></em>
+        </span>
+      </div>
+      <div class="pd-text">
+        <strong>松开载入 PDF</strong>
+        <span>PDF / 图片均可 · 支持多选，载入后可逐页重排</span>
+      </div>
+    </div>
 
     <!-- 图片处理：吸色去背景 + 文字增强 -->
     <div v-if="processModal" class="pt-modal" @click.self="closeProcess">
@@ -1910,14 +2287,11 @@ defineExpose({
       </div>
     </div>
 
-    <div v-if="notice" class="pt-notice" :class="notice.kind">
-      <component :is="notice.kind === 'ok' ? Check : AlertCircle" :size="14" />
-      <span>{{ notice.text }}</span>
-    </div>
+    <div v-if="notice" class="pt-notice" :class="notice.kind">{{ notice.text }}</div>
 
     <div v-if="busy" class="pt-busy">
       <div class="pt-spinner"></div>
-      <strong>正在生成 PDF…</strong>
+      <strong>{{ busyLabel }}</strong>
       <span>文件仅在本地处理</span>
     </div>
   </div>
@@ -1943,16 +2317,18 @@ defineExpose({
 .pt-body { flex: 1; min-height: 0; display: flex; }
 .pt-main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 10px; padding: 14px 16px 16px; }
 
-.pt-dropzone {
-  flex: 1; min-height: 0; border: 1.5px dashed var(--border-strong); border-radius: 10px;
-  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
-  background: #fbfdff; color: var(--muted); cursor: pointer; transition: border-color .15s, background .15s;
+/* 空态：与 OCR 扫描一致的无边框居中版式，只有按钮可点（拖拽仍整块生效） */
+.pt-empty {
+  flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 8px; color: var(--muted); transition: color .15s;
 }
-.pt-dropzone:hover, .pt-dropzone.drag { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
-.pt-drop-icon { width: 46px; height: 46px; border-radius: 50%; display: grid; place-items: center; background: #eaf2f8; color: var(--accent); }
-.pt-dropzone strong { font-size: 13px; font-weight: 600; color: #405569; }
-.pt-dropzone span { font-size: 11px; }
-.pt-drop-actions { display: flex; gap: 8px; margin-top: 4px; }
+.pt-empty.drag { color: var(--accent); }
+/* 与浏览 / 信息提取 / OCR 扫描一致：无底色的灰蓝线性图标 */
+.pt-glyph { flex: none; display: grid; place-items: center; color: inherit; }
+.pt-empty strong { font-size: 15px; font-weight: 500; color: var(--text); }
+.pt-empty p { margin: 0; font-size: 12px; }
+.pt-empty small { font-size: 11px; }
+.pt-empty .empty-actions { margin-top: 6px; }
 
 .pt-list-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 11px; color: var(--muted); padding: 0 2px; }
 .pt-list-head b { color: var(--accent); font-weight: 600; }
@@ -2000,6 +2376,13 @@ defineExpose({
   display: grid; place-items: center; background: rgba(46, 97, 133, .8); color: #fff;
   font-size: 9px; line-height: 1; letter-spacing: .2px;
 }
+/* 册内首页收起按钮：放在左上角，与页码并排 */
+.pg-fold-top {
+  flex: none; width: 18px; height: 18px; padding: 0; border: none; border-radius: 50%;
+  display: grid; place-items: center; background: rgba(36, 48, 64, .7); color: #fff; cursor: pointer;
+}
+.pg-fold-top svg { display: block; }
+.pg-fold-top:hover { background: var(--accent); }
 .pg-remove {
   position: absolute; top: 4px; right: 4px; width: 26px; height: 26px; padding: 0;
   border: none; border-radius: 50%; line-height: 0;
@@ -2079,6 +2462,12 @@ defineExpose({
 .pt-field select { width: 100%; height: 30px; font-size: 12px; }
 .pt-field input[type="range"] { width: 100%; accent-color: var(--accent); }
 .pt-input { width: 100%; height: 30px; font-size: 12px; padding: 0 8px; border: 1px solid var(--border); border-radius: 6px; background: #fff; }
+.pt-dual { display: flex; align-items: flex-start; gap: 8px; margin: 2px 0 12px; padding: 10px; border: 1px solid var(--border); border-radius: 7px; background: #fff; cursor: pointer; }
+.pt-dual:hover { border-color: var(--border-strong); }
+.pt-dual input { flex: none; margin: 2px 0 0; accent-color: var(--accent); }
+.pt-dual span { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.pt-dual strong { font-size: 11.5px; font-weight: 600; color: #35465a; }
+.pt-dual small { font-size: 10px; line-height: 1.6; color: var(--muted); }
 .pt-note { margin-top: 4px; padding: 9px 10px; border-radius: 7px; background: var(--panel-alt); color: var(--muted); font-size: 10px; line-height: 1.6; }
 .pt-divider { height: 1px; background: var(--border); margin: 4px 0 12px; }
 .pt-ops { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
@@ -2185,18 +2574,41 @@ defineExpose({
 .pt-hint.center { text-align: center; }
 .pt-hint { margin: 9px 0 0; font-size: 10px; line-height: 1.6; color: #a1adbb; }
 
-.pt-drop-hint {
-  position: absolute; inset: 8px; z-index: 25; display: grid; place-items: center;
-  border: 2px dashed var(--accent); border-radius: 12px; background: rgba(234, 242, 248, .82);
-  color: var(--accent); font-size: 13px; font-weight: 600; pointer-events: none;
+/* 拖入效果：纸张堆叠 + 顶层纸落下的回弹 */
+.pdf-drop {
+  position: absolute; inset: 0; z-index: 50; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 20px;
+  background: rgba(212,222,235,.92); backdrop-filter: blur(3px);
+  pointer-events: none; animation: pd-fade .16s ease-out;
 }
+.pd-stack { position: relative; width: 148px; height: 186px; }
+.pd-sheet {
+  position: absolute; inset: 0; border-radius: 8px; background: #fff;
+  border: 1px solid var(--border-strong); box-shadow: 0 14px 30px rgba(15,23,42,.15);
+}
+.pd-sheet.s3 { transform: rotate(-9deg) translate(-15px, 11px) scale(.9); opacity: .45; }
+.pd-sheet.s2 { transform: rotate(5deg) translate(13px, 7px) scale(.95); opacity: .75; }
+.pd-sheet.s1 {
+  position: relative; display: flex; flex-direction: column; gap: 10px; padding: 16px 15px;
+  animation: pd-land .42s cubic-bezier(.2,.9,.3,1.25) both;
+}
+.pd-sheet.s1 b { font-size: 12px; font-weight: 700; letter-spacing: 1.6px; color: var(--accent); }
+.pd-sheet.s1 i { display: block; height: 5px; border-radius: 3px; background: #e2e8f0; }
+.pd-sheet.s1 i:nth-of-type(2) { width: 74%; }
+.pd-sheet.s1 i:nth-of-type(3) { width: 56%; }
+.pd-fold { position: absolute; right: 0; bottom: 0; width: 26px; height: 26px; border-radius: 0 0 7px 0; background: linear-gradient(135deg, #eef2f7 50%, #d8e1ec 50%); }
+.pd-text { display: flex; flex-direction: column; align-items: center; gap: 5px; text-align: center; }
+.pd-text strong { font-size: 15px; color: #1f3b52; }
+.pd-text span { font-size: 11.5px; color: #64748b; }
+@keyframes pd-land { from { transform: translateY(-20px) scale(.95); opacity: 0; } to { transform: none; opacity: 1; } }
+@keyframes pd-fade { from { opacity: 0; } to { opacity: 1; } }
 .pt-notice {
   position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); z-index: 20;
   max-width: min(80%, 640px); display: flex; align-items: center; gap: 7px;
-  padding: 8px 13px; border-radius: 8px; font-size: 11px; color: #fff; background: #35465a;
-  box-shadow: 0 8px 24px rgba(15, 23, 42, .18);
+  padding: 7px 12px; border-radius: 8px; font-size: 11.5px; color: #475569; background: #fff;
+  border: 1px solid var(--border); box-shadow: 0 6px 18px rgba(15, 23, 42, .10);
 }
-.pt-notice.error { background: #b64f4b; }
+.pt-notice.error { border-color: var(--red); color: var(--red); }
 .pt-busy {
   position: absolute; inset: 0; z-index: 30; display: flex; flex-direction: column;
   align-items: center; justify-content: center; gap: 9px; background: rgba(238, 241, 246, .72);

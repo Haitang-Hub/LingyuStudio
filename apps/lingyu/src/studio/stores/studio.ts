@@ -21,7 +21,7 @@ import type { DocBlock, DocIR, DocOutlineItem, StudioSession } from '@lingyu/sha
 
 /** 阅读器文本块（DocBlock 子集别名，保留旧导入面） */
 export type Block = DocBlock
-export type StudioView = 'viewer' | 'pdf-tools' | 'ocr-scan' | 'island' | 'about'
+export type StudioView = 'viewer' | 'pdf-tools' | 'ocr-scan' | 'excel-tool' | 'user-info' | 'agent' | 'island' | 'about'
 
 /** 外部修改轮询间隔（ms）：单次 fileStat 很轻，3 秒足够灵敏 */
 const WATCH_INTERVAL_MS = 3000
@@ -563,7 +563,7 @@ export const studio = {
     let outcome: MaskOutcome = { ok: false, message: '' }
     await action(async () => {
       try {
-        const tmp = await docxToPdf(d.sourcePath || '', '')
+        const tmp = await docxToPdf(d.renderPath || d.sourcePath || '', '')
         if (!tmp) throw new Error('当前环境无法生成 PDF，请确认已安装 Microsoft Word')
         await writeBytes(target, await readBytes(tmp))
         trackWork(target)

@@ -104,6 +104,26 @@ pub fn file_write_bytes(path: String, b64: String) -> Result<(), String> {
     write_all(&path, bytes)
 }
 
+/// 内存字节落到系统临时目录并返回路径。
+/// 拖入的旧版 .doc 没有磁盘路径，而 LibreOffice/Word 转换器只认文件，需先落盘。
+#[tauri::command]
+pub fn file_write_temp(b64: String, ext: String) -> Result<String, String> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64.as_bytes())
+        .map_err(|e| format!("base64 解码失败: {e}"))?;
+    let dir = std::env::temp_dir().join("lingyu-drop");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let ext = ext.trim_start_matches('.').to_lowercase();
+    let ext = if ext.is_empty() { "bin".to_string() } else { ext };
+    let path = dir.join(format!("drop_{stamp}.{ext}"));
+    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
 fn write_all(path: &str, bytes: Vec<u8>) -> Result<(), String> {
     if let Some(parent) = std::path::Path::new(path).parent() {
         let _ = std::fs::create_dir_all(parent);

@@ -42,10 +42,13 @@ try {
     throw 'no engine available: ' + ($engineErrors -join ' | ')
   }
 
-  # wdFormatXMLDocument = 12（.docx）
-  [ref]$dstPath = $OutputPath
-  [ref]$dstFormat = 12
-  $doc.SaveAs($dstPath, $dstFormat)
+  # wdFormatXMLDocument = 12 (docx). Some Office/WPS builds reject [ref] int args,
+  # so pass values directly; fall back to SaveAs when SaveAs2 is unavailable.
+  try {
+    $doc.SaveAs2([string]$OutputPath, [int]12)
+  } catch {
+    $doc.SaveAs([string]$OutputPath, [int]12)
+  }
 
   if (-not (Test-Path -LiteralPath $OutputPath)) {
     throw 'DOCX output was not created: ' + $OutputPath

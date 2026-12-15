@@ -5,9 +5,9 @@ import {
   ZoomIn, ZoomOut, ChevronLeft, ChevronRight, ChevronsLeft,
   ChevronUp, ChevronDown, Search, Info,
   BookOpen, LayoutGrid, Compass,
-  ListChecks, FileStack, PanelLeft, PanelRight, X, Maximize2,
+  ListChecks, FileStack, FileText, PanelLeft, PanelRight, X, Maximize2,
   RefreshCw, Columns2, Layers,
-  Wrench, Shield, RotateCcw, FileDown,
+  Wrench, Shield, RotateCcw, FileDown, FileSpreadsheet, Bot, UserRoundSearch,
   Undo2, Redo2, ScanSearch, SquareDashedMousePointer, Replace,
   Trash2, ImagePlus, ClipboardPaste, Star, ExternalLink,
 } from 'lucide-vue-next'
@@ -15,14 +15,17 @@ import { invoke } from '@tauri-apps/api/core'
 import { getVersion } from '@tauri-apps/api/app'
 import { check } from '@tauri-apps/plugin-updater'
 import { pdfjs } from '@lingyu/engine'
-import { readBytes, docxToPdf, buildFieldMasked } from '@lingyu/mask-core'
-import type { DocTextItem, NormalizedRect, DocIR } from '@lingyu/shared'
+import { readBytes, docxToPdf, buildFieldMasked, maskText, restoreText } from '@lingyu/mask-core'
+import type { DocHeadingHint, DocTextItem, NormalizedRect, DocIR } from '@lingyu/shared'
 import { openDocument } from './api'
 import { studio } from './stores/studio'
 import type { Block } from './stores/studio'
 import PdfToolView from './PdfToolView.vue'
 import OcrScanView from './OcrScanView.vue'
 import IslandGuideView from './IslandGuideView.vue'
+import ExcelToolView from './ExcelToolView.vue'
+import UserInfoView from './UserInfoView.vue'
+import AgentView from './AgentView.vue'
 import ReaderPane from './ReaderPane.vue'
 import {
   detectDoc, docHasCodes, docCodeEntries, ensureStore, maskStore, saveMaskSettings,
@@ -82,7 +85,31 @@ const RELEASE_NOTES_V010 = [
   '',
   `完整记录：${REPO_URL}/commits/v0.1.0`,
 ].join('\n')
+const RELEASE_NOTES_V020 = [
+  '灵屿工作室 v0.2.0 —— 新增「提取」「Excel 工具」「AI Agent」三页本地工作台，完善案管表抽取与脱敏还原。',
+  '',
+  '【新增页面】',
+  '· 提取：本地解析 Word / PDF / 文本中的当事人信息与案件要素，按证件号 / 姓名跨文书去重合并，同一字段前后不一致会标出冲突与出处',
+  '· 提取 · 批量替换：按「人员 × 字段」填写新值或一键生成 〔姓名1〕〔证件号1〕等占位符，一次改写 Word 正文、页眉页脚、脚注尾注与批注，另存为 xxx_已替换.docx',
+  '· Excel 工具：本地规则从起诉状、调解协议书、调解笔录与拍照件抽取字段，按内置案管批量导入表 / 调解协议登记表直接生成 xlsx，多文档合并多行',
+  '· AI Agent：多会话对话助手，可上传文档（上传前本地脱敏、产物回本地还原），通过工具调用读文档、抽取字段、校验并生成表格；支持 OpenAI-compatible 服务商预设与系统代理',
+  '',
+  '【修复与完善】',
+  '· 案管表抽取：法人证件号优先取营业执照统一社会信用代码并去掉「（1-1）」等括号内容，多个联系电话只填第一个，标的额取起诉状标的总额与调解协议合计的最高值',
+  '· 提取页支持直接拖入多格式文档（含老式 .doc / .dot），CSV 导出按实际字段动态生成表头并防止科学计数法、日期变形与公式注入',
+  '· 老式 .doc 的查找屏蔽、定向还原、全文替换改读转换副本；中文姓名检测收敛更多误判',
+  '· 启动脚本新增源码变动检测与已安装副本自动同步，任务栏保持灵屿图标',
+  '',
+  `完整记录：${REPO_URL}/releases/tag/v0.2.0`,
+].join('\n')
 const FALLBACK_RELEASES: ReleaseItem[] = [
+  {
+    tag_name: 'v0.2.0',
+    name: '灵屿工作室 v0.2.0',
+    body: RELEASE_NOTES_V020,
+    published_at: '2026-12-15T14:40:00Z',
+    html_url: 'https://github.com/Haitang-Hub/LingyuStudio/releases/tag/v0.2.0',
+  },
   {
     tag_name: 'v0.1.0',
     name: '灵屿工作室 v0.1.0',
@@ -108,7 +135,7 @@ async function loadAppVersion() {
   try {
     appVersion.value = await getVersion()
   } catch {
-    appVersion.value = '0.1.0'
+    appVersion.value = '0.2.0'
   }
 }
 
@@ -219,12 +246,38 @@ const currentPage = ref(0)
 const leftTab = ref<'pages' | 'outline'>('pages')
 const contextCollapsed = ref(false)
 const toolsCollapsed = ref(false)
+/** 右侧工具栏分区：文本处理（独立文本屏蔽/还原）与文档工具（检测/屏蔽/查找/转换） */
+const toolsTab = ref<'text' | 'doc'>('text')
 /** OCR 扫描页左侧队列：在顶栏单独收起 / 展开 */
 const queueCollapsed = ref(false)
+/** 侧栏开合按页面独立：切换视图时保存上一页、恢复当前页，互不串扰 */
+interface PaneState { context: boolean; tools: boolean; queue: boolean }
+const paneStates = new Map<string, PaneState>()
+function paneStateFor(view: string): PaneState {
+  let st = paneStates.get(view)
+  if (!st) { st = { context: false, tools: false, queue: false }; paneStates.set(view, st) }
+  return st
+}
+watch(() => s.view, (next, prev) => {
+  if (prev) {
+    const old = paneStateFor(prev)
+    old.context = contextCollapsed.value
+    old.tools = toolsCollapsed.value
+    old.queue = queueCollapsed.value
+  }
+  const cur = paneStateFor(next)
+  contextCollapsed.value = cur.context
+  toolsCollapsed.value = cur.tools
+  queueCollapsed.value = cur.queue
+})
 /** PDF 工具页实例：顶栏的添加 / 清空 / 生成按钮直接调用其暴露的方法 */
 const pdfToolRef = ref<InstanceType<typeof PdfToolView> | null>(null)
 /** OCR 扫描页实例：顶栏添加 / 清空直接调用其暴露的方法 */
 const ocrScanRef = ref<InstanceType<typeof OcrScanView> | null>(null)
+/** Excel 工具页实例：顶栏打开 / 下载 / 清空直接调用其暴露的方法 */
+const excelToolRef = ref<InstanceType<typeof ExcelToolView> | null>(null)
+/** 信息提取页实例：顶栏添加 / 重新提取 / 清空直接调用其暴露的方法 */
+const userInfoRef = ref<InstanceType<typeof UserInfoView> | null>(null)
 const readerScroll = ref<HTMLElement | null>(null)
 const readerZoom = ref(1)
 const searchQuery = ref('')
@@ -237,6 +290,7 @@ const replaceWith = ref('')
 const replaceInput = ref<HTMLInputElement | null>(null)
 const replaceError = ref('')
 const isWord = computed(() => doc.value?.format === 'docx')
+
 /** 替换命中与搜索命中口径一致：忽略空白、区分大小写（完全匹配） */
 const replaceHits = computed(() => isWord.value ? hitsForField(searchQuery.value, true) : [])
 const replaceCount = computed(() => replaceHits.value.length)
@@ -579,6 +633,164 @@ function onFieldEnter() {
   } else if (fieldMaskCount.value > 0) {
     void maskFieldAll()
   }
+}
+
+/* ---------------- 免文档文本处理：上方输入、下方实时屏蔽 / 还原 ---------------- */
+
+type StandaloneMode = 'mask' | 'restore'
+const standaloneMode = ref<StandaloneMode>('mask')
+const standaloneInput = ref('')
+const standaloneOutput = ref('')
+const standaloneBusy = ref(false)
+const standaloneOutcome = ref<MaskOutcome | null>(null)
+const standaloneModeLabel = computed(() => standaloneMode.value === 'mask' ? '屏蔽' : '还原')
+const standaloneStatus = computed(() => {
+  if (!standaloneInput.value.trim()) return '输入文本后自动生成结果'
+  if (standaloneBusy.value) return '正在实时处理…'
+  if (standaloneOutcome.value) return standaloneOutcome.value.message
+  return ''
+})
+const standaloneStatusKind = computed(() => {
+  if (standaloneOutcome.value && !standaloneOutcome.value.ok) return 'fail'
+  if (standaloneOutcome.value?.ok) return 'ok'
+  return 'idle'
+})
+
+let standaloneTimer = 0
+let standaloneRun = 0
+
+function isDesktopRuntime(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+}
+
+async function readClipboardText(): Promise<string> {
+  if (isDesktopRuntime()) return await invoke<string>('clipboard_read_text')
+  return await navigator.clipboard.readText()
+}
+
+async function writeClipboardText(text: string): Promise<void> {
+  if (isDesktopRuntime()) {
+    const ok = await invoke<boolean>('clipboard_write_text', { text })
+    if (!ok) throw new Error('系统剪贴板写入失败')
+    return
+  }
+  await navigator.clipboard.writeText(text)
+}
+
+/** 输入、模式或共享设置变化后，短延迟合并连续输入再重算结果 */
+function scheduleStandaloneRender(): void {
+  window.clearTimeout(standaloneTimer)
+  const run = ++standaloneRun
+  if (!standaloneInput.value.trim()) {
+    standaloneOutput.value = ''
+    standaloneOutcome.value = null
+    standaloneBusy.value = false
+    return
+  }
+  standaloneBusy.value = true
+  standaloneOutcome.value = null
+  standaloneTimer = window.setTimeout(() => { void renderStandalone(run) }, 120)
+}
+
+async function renderStandalone(run: number): Promise<void> {
+  const source = standaloneInput.value
+  if (!source.trim()) {
+    if (run === standaloneRun) standaloneBusy.value = false
+    return
+  }
+  try {
+    await ensureStore()
+    if (run !== standaloneRun) return
+    if (standaloneMode.value === 'mask') {
+      const result = maskText(source, maskStore.vault, {
+        toggles: maskStore.settings.toggles,
+        maskStyle: maskStore.settings.maskStyle,
+      })
+      if (result.items.length) await maskStore.persistVault()
+      if (run !== standaloneRun) return
+      standaloneOutput.value = result.masked
+      standaloneOutcome.value = {
+        ok: true,
+        count: result.items.length,
+        message: result.items.length ? `已屏蔽 ${result.items.length} 处敏感信息` : '未检测到敏感信息，已保留原文',
+      }
+    } else {
+      const result = restoreText(source, maskStore.vault)
+      if (run !== standaloneRun) return
+      standaloneOutput.value = result.text
+      standaloneOutcome.value = {
+        ok: true,
+        count: result.resolved,
+        message: result.resolved
+          ? `已还原 ${result.resolved} 处${result.missing.length ? `，${result.missing.length} 处编码缺失` : ''}`
+          : '没有可还原的屏蔽编码，已保留原文',
+      }
+    }
+  } catch (error) {
+    if (run === standaloneRun) {
+      standaloneOutcome.value = { ok: false, message: `处理失败：${error instanceof Error ? error.message : String(error)}` }
+    }
+  } finally {
+    if (run === standaloneRun) standaloneBusy.value = false
+  }
+}
+
+watch([standaloneInput, standaloneMode, maskStyle, toggles], scheduleStandaloneRender)
+
+/** 粘贴文本时去掉空行，保留段内空格与原有顺序 */
+function stripBlankLines(text: string): string {
+  return text
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .filter((line) => line.trim().length > 0)
+    .join('\n')
+}
+
+async function pasteStandaloneText(): Promise<void> {
+  try {
+    standaloneInput.value = stripBlankLines(await readClipboardText())
+  } catch (error) {
+    standaloneOutcome.value = { ok: false, message: `读取剪贴板失败：${error instanceof Error ? error.message : String(error)}` }
+  }
+}
+
+/** 在输入框内直接 Ctrl+V 粘贴时也去掉空行 */
+async function onStandalonePaste(event: ClipboardEvent): Promise<void> {
+  event.preventDefault()
+  const target = event.target as HTMLTextAreaElement
+  const start = target.selectionStart ?? standaloneInput.value.length
+  const end = target.selectionEnd ?? start
+  let text = event.clipboardData?.getData('text/plain') || ''
+  if (!text) {
+    try {
+      text = await readClipboardText()
+    } catch (error) {
+      standaloneOutcome.value = { ok: false, message: `读取剪贴板失败：${error instanceof Error ? error.message : String(error)}` }
+      return
+    }
+  }
+  const cleaned = stripBlankLines(text)
+  standaloneInput.value = standaloneInput.value.slice(0, start) + cleaned + standaloneInput.value.slice(end)
+  await nextTick()
+  const caret = start + cleaned.length
+  target.selectionStart = caret
+  target.selectionEnd = caret
+  target.focus()
+}
+
+async function copyStandaloneOutput(): Promise<void> {
+  const output = standaloneOutput.value || standaloneInput.value
+  if (!output) return
+  try {
+    await writeClipboardText(output)
+    standaloneOutcome.value = { ok: true, message: '已复制处理结果' }
+  } catch (error) {
+    standaloneOutcome.value = { ok: false, message: `复制失败：${error instanceof Error ? error.message : String(error)}` }
+  }
+}
+
+function clearStandaloneText(): void {
+  standaloneInput.value = ''
 }
 
 /* ---------------- PDF 框选遮盖（拖完立即生效） ---------------- */
@@ -955,6 +1167,13 @@ function normText(t: string): string {
   return t.replace(/\s+/g, '')
 }
 
+/** Word 原文按段落对齐与字号标记出的标题 */
+function headingHint(text: string): DocHeadingHint | undefined {
+  const key = normText(text)
+  if (!key) return undefined
+  return doc.value?.headingHints?.find((h) => normText(h.text) === key)
+}
+
 /** 段落文本是否为该页的大纲条目（完全一致或互为前缀） */
 function matchOutline(pageIndex: number, text: string): boolean {
   const t = normText(text)
@@ -971,23 +1190,29 @@ function matchOutline(pageIndex: number, text: string): boolean {
 function textPageParas(pg: PageView, pageIndex: number): ReadStructurePara[] {
   const blocks = pg.blocks
   if (blocks.length) {
-    return blocks.map((b, bi) => ({
-      heading: matchOutline(pageIndex, b.text),
-      center: false,
+    return blocks.map((b, bi) => {
+      const hint = headingHint(b.text)
+      return {
+        heading: Boolean(hint) || matchOutline(pageIndex, b.text),
+        center: hint?.center ?? false,
+        indent: false,
+        firstPage: pageIndex,
+        startsPage: false,
+        items: [{ text: b.text, start: 0, end: b.text.length, page: pageIndex, lineKey: `l-${pageIndex}-${bi}` }],
+      }
+    })
+  }
+  return (pg.text || '').split('\n').map((t, li) => {
+    const hint = headingHint(t)
+    return {
+      heading: Boolean(hint) || matchOutline(pageIndex, t),
+      center: hint?.center ?? false,
       indent: false,
       firstPage: pageIndex,
       startsPage: false,
-      items: [{ text: b.text, start: 0, end: b.text.length, page: pageIndex, lineKey: `l-${pageIndex}-${bi}` }],
-    }))
-  }
-  return (pg.text || '').split('\n').map((t, li) => ({
-    heading: matchOutline(pageIndex, t),
-    center: false,
-    indent: false,
-    firstPage: pageIndex,
-    startsPage: false,
-    items: [{ text: t, start: 0, end: t.length, page: pageIndex, lineKey: `l-${pageIndex}-${li}` }],
-  }))
+      items: [{ text: t, start: 0, end: t.length, page: pageIndex, lineKey: `l-${pageIndex}-${li}` }],
+    }
+  })
 }
 
 interface RowBox { x0: number; x1: number; yTop: number; fs: number; items: DocTextItem[] }
@@ -1041,10 +1266,11 @@ function groupPageParas(pg: PageView, pageIndex: number): ReadStructurePara[] {
     if (!buf.length) return
     const first = buf[0]
     const joined = normText(buf.flatMap((r) => r.items).map((i) => i.text).join(''))
-    const heading = matchOutline(pageIndex, joined)
+    const hint = headingHint(joined)
+    const heading = Boolean(hint) || matchOutline(pageIndex, joined)
     const charW = (first.fs * ph) / pw
-    const center = buf.length === 1
-      && (first.x0 - marginX) > charW * 5 && (maxRight - first.x1) > charW * 5
+    const center = hint?.center ?? (buf.length === 1
+      && (first.x0 - marginX) > charW * 5 && (maxRight - first.x1) > charW * 5)
     const indent = !heading && !center && (first.x0 - marginX) > charW * 1.15
     paras.push({
       heading, center, indent,
@@ -1055,16 +1281,21 @@ function groupPageParas(pg: PageView, pageIndex: number): ReadStructurePara[] {
     buf = []
   }
   contentRows.forEach((r, ri) => {
-    if (!ri) { buf.push(r); return }
-    const prev = contentRows[ri - 1]
-    const fs = Math.max(prev.fs, r.fs)
-    const charW = (fs * ph) / pw
-    const pitch = r.yTop - prev.yTop
-    const indentStart = (r.x0 - marginX) > charW * 1.15
-    const atMargin = (r.x0 - marginX) <= charW * 0.5
-    const prevShort = (maxRight - prev.x1) > charW * 2
-    if (indentStart || pitch > fs * 2.3 || (prevShort && atMargin)) flush()
+    // Word 原文标题独占一段，不与相邻行合并，保证居中与加粗按原格式呈现
+    const rowIsHeading = Boolean(headingHint(normText(r.items.map((i) => i.text).join(''))))
+    if (rowIsHeading && buf.length) flush()
+    if (ri) {
+      const prev = contentRows[ri - 1]
+      const fs = Math.max(prev.fs, r.fs)
+      const charW = (fs * ph) / pw
+      const pitch = r.yTop - prev.yTop
+      const indentStart = (r.x0 - marginX) > charW * 1.15
+      const atMargin = (r.x0 - marginX) <= charW * 0.5
+      const prevShort = (maxRight - prev.x1) > charW * 2
+      if (indentStart || pitch > fs * 2.3 || (prevShort && atMargin)) flush()
+    }
     buf.push(r)
+    if (rowIsHeading) flush()
   })
   flush()
   return paras
@@ -1251,7 +1482,7 @@ async function ensurePdfSource(): Promise<void> {
       bytes = await readBytes(current.sourcePath ?? '')
     } else {
       // outDir 传空：Rust 侧走默认临时目录
-      const pdfPath = await docxToPdf(current.sourcePath ?? '', '')
+      const pdfPath = await docxToPdf(current.renderPath || current.sourcePath || '', '')
       if (!pdfPath) throw new Error('无法生成 Word 页面渲染源，已按文本显示')
       bytes = await readBytes(pdfPath)
     }
@@ -2046,6 +2277,7 @@ onMounted(() => {
 })
 onUnmounted(() => {
   window.clearTimeout(updateCheckTimer)
+  window.clearTimeout(standaloneTimer)
   window.removeEventListener('keydown', onViewerKeydown)
   window.removeEventListener('pointerdown', onGlobalPointerDown)
   window.clearTimeout(zoomTimer)
@@ -2113,15 +2345,52 @@ onMounted(() => {
           <button class="top-btn primary" :disabled="!pdfToolRef?.canExport || !!pdfToolRef?.busy" @click="pdfToolRef?.exportPdf()">
             <Download :size="15" /> 生成并保存 PDF
           </button>
+          <button class="top-btn" :disabled="!pdfToolRef?.canExportSelected || !!pdfToolRef?.busy"
+            :title="`仅下载勾选的 ${pdfToolRef?.selectedCount || 0} 页`" @click="pdfToolRef?.exportSelectedPdf()">
+            <ListChecks :size="15" /> 下载所选页
+          </button>
           <span class="sep"></span>
-          <button class="top-btn icon-only" :class="{ on: !toolsCollapsed }"
-            @click="toolsCollapsed = !toolsCollapsed"><PanelRight :size="15" /></button>
+          <div class="pane-switch">
+            <button class="pane-switch-btn" disabled title="PDF 工具页没有左侧栏" aria-label="左侧栏不可用"><PanelLeft :size="16" /></button>
+            <button class="pane-switch-btn" :class="{ on: !toolsCollapsed }"
+              :aria-label="toolsCollapsed ? '展开右侧栏' : '收起右侧栏'"
+              @click="toolsCollapsed = !toolsCollapsed"><PanelRight :size="16" /></button>
+          </div>
         </template>
         <template v-else-if="s.view === 'island'">
           <span class="view-hint">功能与规则说明，页面及胶囊文案可在此编辑</span>
         </template>
         <template v-else-if="s.view === 'about'">
           <span class="view-hint">版本与更新、功能说明都在下方页面中</span>
+        </template>
+        <template v-else-if="s.view === 'excel-tool'">
+          <button class="top-btn" :disabled="s.busy" @click="excelToolRef?.openAddPicker()"><FilePlus2 :size="15" /> 添加</button>
+          <button class="top-btn" :disabled="!excelToolRef?.getItemCount()" @click="excelToolRef?.clearAll()"><Trash2 :size="15" /> 清空</button>
+          <button class="top-btn primary" :disabled="!excelToolRef?.getItemCount() || s.busy" @click="excelToolRef?.exportXlsx()"><Download :size="15" /> 下载</button>
+          <span class="sep"></span>
+          <button class="top-btn icon-only" :class="{ on: !queueCollapsed }"
+            @click="queueCollapsed = !queueCollapsed"><PanelLeft :size="15" /></button>
+          <button class="top-btn icon-only" :class="{ on: !toolsCollapsed }"
+            @click="toolsCollapsed = !toolsCollapsed"><PanelRight :size="15" /></button>
+        </template>
+        <template v-else-if="s.view === 'user-info'">
+          <button class="top-btn" @click="userInfoRef?.openAddPicker()"><FilePlus2 :size="15" /> 添加文档</button>
+          <button class="top-btn" :disabled="!userInfoRef?.getItemCount()" @click="userInfoRef?.reextract()"><RefreshCw :size="15" /> 重新提取</button>
+          <button class="top-btn" :disabled="!userInfoRef?.getItemCount()" @click="userInfoRef?.clearAll()"><Trash2 :size="15" /> 清空</button>
+          <button class="top-btn primary" :disabled="!userInfoRef?.getItemCount()" @click="userInfoRef?.exportCsv()"><Download :size="15" /> 导出 CSV</button>
+          <span class="sep"></span>
+          <button class="top-btn icon-only" :class="{ on: !queueCollapsed }"
+            @click="queueCollapsed = !queueCollapsed"><PanelLeft :size="15" /></button>
+          <button class="top-btn icon-only" :class="{ on: !toolsCollapsed }"
+            @click="toolsCollapsed = !toolsCollapsed"><PanelRight :size="15" /></button>
+        </template>
+        <template v-else-if="s.view === 'agent'">
+          <span class="view-hint">对话整理文档 · 上传先脱敏 · 产物本地还原</span>
+          <span class="sep"></span>
+          <button class="top-btn icon-only" :class="{ on: !queueCollapsed }"
+            @click="queueCollapsed = !queueCollapsed"><PanelLeft :size="15" /></button>
+          <button class="top-btn icon-only" :class="{ on: !toolsCollapsed }"
+            @click="toolsCollapsed = !toolsCollapsed"><PanelRight :size="15" /></button>
         </template>
         <template v-else>
           <button class="top-btn" @click="ocrScanRef?.openAddPicker()"><ImagePlus :size="15" /> 添加</button>
@@ -2138,10 +2407,10 @@ onMounted(() => {
     </header>
 
     <div class="workbench-body"
-      :class="{ 'ctx-collapsed': contextCollapsed, 'tools-collapsed': toolsCollapsed, 'viewer-mode': s.view === 'viewer', 'tool-mode': s.view === 'pdf-tools', 'ocr-mode': s.view === 'ocr-scan', 'island-mode': s.view === 'island', 'about-mode': s.view === 'about', resizing: resizingPane }"
+      :class="{ 'ctx-collapsed': contextCollapsed, 'tools-collapsed': toolsCollapsed, 'viewer-mode': s.view === 'viewer', 'tool-mode': s.view === 'pdf-tools', 'ocr-mode': s.view === 'ocr-scan', 'island-mode': s.view === 'island', 'about-mode': s.view === 'about', 'full-mode': s.view === 'excel-tool' || s.view === 'user-info' || s.view === 'agent', resizing: resizingPane }"
       :style="{ '--ctx-w': contextCollapsed ? '0px' : `${ctxWidth}px`, '--tools-w': toolsCollapsed ? '0px' : `${toolsWidth}px` }">
       <!-- 浏览页左右栏、OCR 页左队列栏共用 ctx 宽度；三页右侧栏共用 tools 宽度 -->
-      <div v-if="s.view !== 'about' && s.view !== 'island' && ((s.view === 'viewer' && !contextCollapsed) || (s.view === 'ocr-scan' && !queueCollapsed))"
+      <div v-if="s.view !== 'about' && s.view !== 'island' && ((s.view === 'viewer' && !contextCollapsed) || ((s.view === 'ocr-scan' || s.view === 'excel-tool' || s.view === 'user-info' || s.view === 'agent') && !queueCollapsed))"
         class="pane-resizer resizer-ctx"
         :style="{ left: `calc(64px + ${ctxWidth}px - 4px)` }"
         @pointerdown="startResize('ctx', $event)"></div>
@@ -2153,6 +2422,10 @@ onMounted(() => {
           <BookOpen :size="18" />
           <small>浏览</small>
         </button>
+        <button class="rail-btn" :class="{ active: s.view === 'user-info' }" @click="studio.setView('user-info')">
+          <UserRoundSearch :size="18" />
+          <small>提取</small>
+        </button>
         <button class="rail-btn" :class="{ active: s.view === 'pdf-tools' }" @click="studio.setView('pdf-tools')">
           <Layers :size="18" />
           <small class="multiline">PDF<br />工具</small>
@@ -2160,6 +2433,14 @@ onMounted(() => {
         <button class="rail-btn" :class="{ active: s.view === 'ocr-scan' }" @click="studio.setView('ocr-scan')">
           <ScanSearch :size="18" />
           <small class="multiline">OCR<br />扫描</small>
+        </button>
+        <button class="rail-btn" :class="{ active: s.view === 'excel-tool' }" @click="studio.setView('excel-tool')">
+          <FileSpreadsheet :size="18" />
+          <small class="multiline">Excel<br />工具</small>
+        </button>
+        <button class="rail-btn" :class="{ active: s.view === 'agent' }" @click="studio.setView('agent')">
+          <Bot :size="18" />
+          <small class="multiline">AI<br />Agent</small>
         </button>
         <button class="rail-btn" :class="{ active: s.view === 'island' }" @click="studio.setView('island')">
           <Compass :size="18" />
@@ -2352,7 +2633,7 @@ onMounted(() => {
             </div>
           </div>
           <div v-else class="stage-empty">
-            <div class="empty-glyph"><FileStack :size="40" :stroke-width="1.5" /></div>
+            <div class="empty-glyph"><FileText :size="34" /></div>
             <h2>打开一份文档</h2>
             <p>Word、PDF 连续浏览，支持搜索、缩放、敏感信息屏蔽与下载</p>
             <p v-if="s.session && (s.sourceMissing || s.loadError)" class="stage-warn">{{ s.loadError || '源文件不存在或已被移动' }}</p>
@@ -2397,6 +2678,86 @@ onMounted(() => {
 
       <aside class="tools">
         <div class="tools-head"><Wrench :size="14" /> 工具<span>{{ doc ? '当前文档' : '未打开' }}</span></div>
+        <div class="tools-tabs" role="tablist" aria-label="工具分区">
+          <button type="button" role="tab" :aria-selected="toolsTab === 'text'" :class="{ on: toolsTab === 'text' }"
+            @click="toolsTab = 'text'"><FileText :size="13" /> 文本处理</button>
+          <button type="button" role="tab" :aria-selected="toolsTab === 'doc'" :class="{ on: toolsTab === 'doc' }"
+            @click="toolsTab = 'doc'"><Wrench :size="13" /> 文档工具</button>
+        </div>
+
+        <div v-show="toolsTab === 'text'" class="tools-tab-panel">
+        <section class="tool-sec standalone-tool">
+          <div class="standalone-head">
+            <h4>文本屏蔽 / 还原</h4>
+            <span class="live-badge"><i></i>实时</span>
+          </div>
+          <div class="live-switch" role="group" aria-label="处理模式">
+            <button type="button" :class="{ on: standaloneMode === 'mask' }" @click="standaloneMode = 'mask'">
+              <Shield :size="12" /> 屏蔽
+            </button>
+            <button type="button" :class="{ on: standaloneMode === 'restore' }" @click="standaloneMode = 'restore'">
+              <RotateCcw :size="12" /> 还原
+            </button>
+          </div>
+          <div class="live-editor">
+            <div class="live-editor-head">
+              <label for="standalone-input">输入文本</label>
+              <div class="live-actions">
+                <button class="tool-btn small" @click="pasteStandaloneText"><ClipboardPaste :size="12" /> 粘贴</button>
+                <button class="tool-btn small" :disabled="!standaloneInput && !standaloneOutput" @click="clearStandaloneText">
+                  <Trash2 :size="12" /> 清空
+                </button>
+              </div>
+            </div>
+            <textarea id="standalone-input" v-model="standaloneInput" class="live-textarea"
+              placeholder="粘贴文本或从文档中复制选中文本后粘贴到这里（自动去掉空行）…"
+              @paste="onStandalonePaste"></textarea>
+          </div>
+          <div class="live-arrow">
+            <ChevronDown :size="13" />
+            <span>实时{{ standaloneModeLabel }}</span>
+          </div>
+          <div class="live-editor">
+            <div class="live-editor-head">
+              <label for="standalone-output">{{ standaloneModeLabel }}结果</label>
+              <button class="tool-btn small" :disabled="!standaloneOutput" @click="copyStandaloneOutput">
+                <ClipboardPaste :size="12" /> 复制
+              </button>
+            </div>
+            <textarea id="standalone-output" :value="standaloneOutput" class="live-textarea is-result" readonly
+              :placeholder="standaloneInput.trim() ? '生成中…' : '输入文本后在这里实时显示结果'"></textarea>
+          </div>
+          <div class="live-status" :class="standaloneStatusKind">
+            <i></i><span>{{ standaloneStatus }}</span>
+          </div>
+          <p class="tool-note">{{ doc ? '可选中文档文本并复制粘贴到上方输入；' : '' }}文本仅在本机处理，不会上传；屏蔽编码与文档共用映射库，可随时还原。</p>
+        </section>
+
+        <template v-if="!doc">
+          <section class="tool-sec">
+            <h4>屏蔽方式</h4>
+            <div class="mask-style">
+              <button v-for="m in MASK_STYLES" :key="m.key" :class="{ on: maskStyle === m.key }"
+                :disabled="standaloneBusy" @click="setMaskStyle(m.key)">{{ m.label }}</button>
+            </div>
+            <p class="tool-note">{{ maskStyleDesc }}</p>
+            <div class="detect-fold" role="button" tabindex="0"
+              @click="detectOpen = !detectOpen" @keydown.enter.prevent="detectOpen = !detectOpen">
+              <span>检测项</span>
+              <small>{{ detectOnCount }}/{{ DETECT_ITEMS.length }}</small>
+              <ChevronDown :size="13" class="fold-arrow" :class="{ flip: detectOpen }" />
+            </div>
+            <div v-show="detectOpen" class="toggle-grid">
+              <label v-for="[key, label] in DETECT_ITEMS" :key="key" class="toggle-item">
+                <input type="checkbox" :checked="toggles[key]" :disabled="standaloneBusy" @change="flipToggle(key)" />
+                <span>{{ label }}</span>
+              </label>
+            </div>
+          </section>
+        </template>
+        </div>
+
+        <div v-show="toolsTab === 'doc'" class="tools-tab-panel">
         <template v-if="doc">
           <section class="tool-sec">
             <h4>敏感信息</h4>
@@ -2548,13 +2909,26 @@ onMounted(() => {
             </div>
           </section>
         </template>
-        <div v-else class="panel-empty">先打开一份文档<br />这里提供检测、屏蔽与还原工具</div>
+
+        <template v-else>
+          <div class="panel-empty">先打开一份文档<br />这里提供检测、屏蔽与还原工具</div>
+        </template>
+        </div>
       </aside>
       </template>
 
       <KeepAlive>
         <PdfToolView v-if="s.view === 'pdf-tools'" ref="pdfToolRef" :tools-collapsed="toolsCollapsed" :tools-width="toolsWidth" />
         <OcrScanView v-else-if="s.view === 'ocr-scan'" ref="ocrScanRef" :tools-collapsed="toolsCollapsed" :queue-collapsed="queueCollapsed" :ctx-width="ctxWidth" :tools-width="toolsWidth" />
+        <ExcelToolView v-else-if="s.view === 'excel-tool'" ref="excelToolRef"
+          :queue-collapsed="queueCollapsed" :tools-collapsed="toolsCollapsed"
+          :ctx-width="ctxWidth" :tools-width="toolsWidth" />
+        <UserInfoView v-else-if="s.view === 'user-info'" ref="userInfoRef"
+          :queue-collapsed="queueCollapsed" :tools-collapsed="toolsCollapsed"
+          :ctx-width="ctxWidth" :tools-width="toolsWidth" />
+        <AgentView v-else-if="s.view === 'agent'"
+          :queue-collapsed="queueCollapsed" :tools-collapsed="toolsCollapsed"
+          :ctx-width="ctxWidth" :tools-width="toolsWidth" />
       </KeepAlive>
 
       <IslandGuideView v-if="s.view === 'island'" />

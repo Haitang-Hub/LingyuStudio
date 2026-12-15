@@ -4,7 +4,7 @@
  * 页面渲染由阅读器用 pdfjs 实时完成，这里只产出文本层与几何信息。
  */
 import { unzipSync } from 'fflate'
-import type { DocBlock, DocOutlineItem, DocPage, DocTextItem, PageKind } from '@lingyu/shared'
+import type { DocBlock, DocHeadingHint, DocOutlineItem, DocPage, DocTextItem, PageKind } from '@lingyu/shared'
 import { inferOutline } from './outline'
 import pdfjs from './pdfjs'
 import { invoke } from '@tauri-apps/api/core'
@@ -14,6 +14,8 @@ export interface ParsedDocument {
   blocks: DocBlock[]
   pages: DocPage[]
   outline?: DocOutlineItem[]
+  /** Word 原文标题提示（居中 / 大字号段落），供目录与阅读排版使用 */
+  headingHints?: DocHeadingHint[]
 }
 
 const ENTITIES: Record<string, string> = {
@@ -40,12 +42,108 @@ function makePage(
 
 /* ---------------- Word (.docx) ---------------- */
 
+/**
+ * 从 OOXML 段落格式提取真正的标题：Word 里居中的大字段落，以及两端对齐的特大字号短标题。
+ * 这里用原文格式而不是 PDF 文本层猜测版式，能避开两端对齐的长正文行被误认成标题。
+ * 严格按原文顺序「一段一提示」：重复标题（如多份「保证书」、重复出现的机构名）必须
+ * 各自保留，否则多个标题会被合并成一个目录项；定位由 outlineFromHints 逐一对号入座。
+ */
+function extractHeadingHints(xml: string): DocHeadingHint[] {
+  const hints: DocHeadingHint[] = []
+  for (const m of xml.matchAll(/<w:p(?:\s[^>]*)?>([\s\S]*?)<\/w:p>/g)) {
+    const body = m[1] ?? ''
+    const text = [...body.matchAll(/<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>/g)]
+      .map((t) => decodeXml(t[1] ?? '')).join('').replace(/\s+/g, ' ').trim()
+    const key = text.replace(/\s+/g, '')
+    if (key.length < 2 || key.length > 30 || /\d/.test(key)) continue
+    const jc = body.match(/<w:jc\b[^>]*w:val="([^"]+)"/)?.[1] ?? ''
+    const center = jc === 'center' || jc === '1'
+    const sizes = [...body.matchAll(/<w:sz\b[^>]*w:val="(\d+)"/g)].map((v) => Number(v[1]) / 2)
+    const size = sizes.length ? Math.max(...sizes) : 0
+    if (!(center ? size >= 18 : size >= 24)) continue
+    hints.push({ text: key, center, size })
+  }
+  return hints
+}
+
+/**
+ * 机构名抬头 / 落款（如「××民商事调解中心」）：在 Word 里与紧随其后的文档标题
+ * 同属一个封面版式，属于同一个大标题，不能单独占一个目录项。
+ * 排版提示仍保留它们（阅读区居中与断段用），这里只在生成目录时排除。
+ */
+function isLetterhead(text: string): boolean {
+  const key = text.replace(/\s+/g, '')
+  return /(调解中心|人民法院|检察院|委员会|事务所|服务中心|管理局|支队|大队)$/.test(key)
+    && !/(书|录|表|单|函|须知|公示|协议)$/.test(key)
+}
+
+/** 按原文标题提示在解析后的页面里定位，重建目录（保留跨页重复标题，排除机构名抬头） */
+function outlineFromHints(hints: DocHeadingHint[], pages: DocPage[]): DocOutlineItem[] {
+  const norm = (value: string) => value.replace(/\s+/g, '')
+  const titles = hints.filter((h) => !isLetterhead(h.text))
+  interface FlatLine {
+    pageIndex: number
+    lineIndex: number
+    line: string
+    offset: number
+    height: number
+    median: number
+  }
+  const flat: FlatLine[] = []
+  pages.forEach((page, pi) => {
+    const lines = (page?.text ?? '').split('\n')
+    const heights = (page?.textItems ?? []).map((it) => it.height).sort((a, b) => a - b)
+    const median = heights[Math.floor(heights.length / 2)] || 0
+    let offset = 0
+    lines.forEach((line, li) => {
+      const own = page?.textItems?.filter((it) => it.start >= offset && it.start < offset + line.length) ?? []
+      const height = own.length ? own.reduce((sum, it) => sum + it.height, 0) / own.length : 0
+      flat.push({ pageIndex: pi, lineIndex: li, line, offset, height, median })
+      offset += line.length + 1
+    })
+  })
+
+  const result: DocOutlineItem[] = []
+  const used = new Set<number>()
+  let cursor = 0
+  for (const hint of titles) {
+    const find = (start: number, end: number): number => {
+      let fallback = -1
+      for (let i = start; i < end; i++) {
+        if (used.has(i) || norm(flat[i]!.line) !== hint.text) continue
+        if (fallback < 0) fallback = i
+        // 同一文字可能在正文里反复出现，优先落在明显大于正文的字号行上
+        if (flat[i]!.height > 0 && flat[i]!.median > 0 && flat[i]!.height >= flat[i]!.median * 1.15) return i
+      }
+      return fallback
+    }
+    let found = find(cursor, flat.length)
+    if (found < 0) found = find(0, cursor)
+    if (found < 0) continue
+    used.add(found)
+    cursor = found + 1
+    const hit = flat[found]!
+    const own = pages[hit.pageIndex]?.textItems?.filter((it) => it.start >= hit.offset && it.start < hit.offset + hit.line.length) ?? []
+    const pageLines = flat.filter((f) => f.pageIndex === hit.pageIndex).length
+    const top = own.length ? Math.min(...own.map((it) => it.y)) : hit.lineIndex / Math.max(1, pageLines)
+    result.push({
+      id: `ol-${result.length}`,
+      title: hint.text,
+      pageIndex: hit.pageIndex,
+      top: Math.max(0, Math.min(1, top)),
+      level: 1,
+    })
+  }
+  return result
+}
+
 /** 解析 OOXML 主文档流，按 w:p 段落提取文本（虚拟分页） */
 export function parseDocx(buffer: Uint8Array, makeId: (i: number) => string): ParsedDocument {
   const files = unzipSync(buffer)
   const entry = files['word/document.xml']
   if (!entry) throw new Error('不是有效的 docx（缺少 word/document.xml）')
   const xml = new TextDecoder('utf-8').decode(entry)
+  const hints = extractHeadingHints(xml)
 
   const paragraphs = [...xml.matchAll(/<w:p(?:\s[^>]*)?>([\s\S]*?)<\/w:p>/g)]
     .map((m) => [...m[1].matchAll(/<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>/g)]
@@ -65,7 +163,8 @@ export function parseDocx(buffer: Uint8Array, makeId: (i: number) => string): Pa
     ))
   }
   if (!pages.length) pages.push(makePage('pg0', 'word', '', 0, { width: 794, height: 1123 }))
-  return { blocks, pages, outline: inferOutline(pages) }
+  const outline = hints.length ? outlineFromHints(hints, pages) : inferOutline(pages)
+  return { blocks, pages, outline, headingHints: hints }
 }
 
 function isRenderableDocx(buffer: Uint8Array): boolean {
@@ -96,6 +195,9 @@ export async function parseDocxWithPreview(
 ): Promise<ParsedDocument> {
   const buffer = await readBytes(srcPath)
   if (!isRenderableDocx(buffer)) return parseDocx(buffer, makeId)
+  const files = unzipSync(buffer)
+  const xmlEntry = files['word/document.xml']
+  const hints = xmlEntry ? extractHeadingHints(new TextDecoder('utf-8').decode(xmlEntry)) : []
   let pdfPath: string | null = null
   try {
     // outDir 传空：Rust 侧走默认临时目录
@@ -103,10 +205,13 @@ export async function parseDocxWithPreview(
   } catch { pdfPath = null }
   if (!pdfPath) return parseDocx(buffer, makeId)
   const parsed = await parsePdf(await readBytes(pdfPath), makeId)
+  const pages = parsed.pages.map((page) => ({ ...page, kind: 'word' as const }))
+  const outline = hints.length ? outlineFromHints(hints, pages) : (parsed.outline ?? [])
   return {
     blocks: parsed.blocks,
-    pages: parsed.pages.map((page) => ({ ...page, kind: 'word' as const })),
-    outline: parsed.outline,
+    pages,
+    outline: outline.length ? outline : parsed.outline,
+    headingHints: hints,
   }
 }
 

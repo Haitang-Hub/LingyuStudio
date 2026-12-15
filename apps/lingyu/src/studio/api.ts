@@ -13,7 +13,7 @@ import {
 } from '@lingyu/engine'
 import {
   fileStat, readBytes, writeBytes, workspaceLoad, workspaceSave,
-  docxToPdf, basename,
+  docxToPdf, basename, extOf, isLegacyDoc, getConverted,
 } from '@lingyu/mask-core'
 import { emptyDoc, type DocIR, type DocOutlineItem, type FileStat, type StudioSession } from '@lingyu/shared'
 
@@ -82,25 +82,31 @@ async function fingerprint(path: string): Promise<FileStat | null> {
   return st && st.exists && !st.isDir ? st : null
 }
 
-/** 解析单个文件为 DocIR（docx 走 Word COM 转 PDF 管线，失败回退纯文本分页） */
-async function parseFile(srcPath: string, name: string, format: string): Promise<DocIR> {
+/**
+ * 解析单个文件为 DocIR。
+ * sourcePath 始终记原始文件（下载原文件用），renderPath 记真正可读的 docx 副本
+ * （仅老式 .doc：先由 Word COM 转成临时 .docx 再解析）。
+ */
+async function parseFile(readPath: string, name: string, format: string, sourcePath = readPath): Promise<DocIR> {
   const doc = emptyDoc(makeDocId(), name, format)
   const parsed = format === 'docx'
-    ? await parseDocxWithPreview(srcPath, (i) => `b${i}`)
-    : await parsePdf(await readBytes(srcPath), (i) => `b${i}`)
+    ? await parseDocxWithPreview(readPath, (i) => `b${i}`)
+    : await parsePdf(await readBytes(readPath), (i) => `b${i}`)
   doc.blocks = parsed.blocks
   doc.pages = parsed.pages
   doc.outline = parsed.outline ?? []
-  doc.sourcePath = srcPath
+  doc.headingHints = parsed.headingHints
+  doc.sourcePath = sourcePath
+  if (readPath !== sourcePath) doc.renderPath = readPath
   return doc
 }
 
-/** 系统对话框选文件：单文档，一次只选一份（仅 Word .docx 与 PDF） */
+/** 系统对话框选文件：单文档，一次只选一份（Word .docx/.doc 与 PDF） */
 export async function pickFiles(): Promise<string[]> {
   const picked = await open({
     multiple: false,
     title: '打开文档',
-    filters: [{ name: 'Word 与 PDF 文档', extensions: ['docx', 'pdf'] }],
+    filters: [{ name: 'Word 与 PDF 文档', extensions: ['docx', 'doc', 'dot', 'pdf'] }],
   })
   if (!picked || typeof picked !== 'string') return []
   return [picked]
@@ -118,15 +124,26 @@ export function missingSourceMessage(path: string): string {
 export async function openDocument(path: string, persist = true): Promise<{ result: Result; session: StudioSession | null; doc: DocIR | null }> {
   const name = basename(path)
   try {
+    const ext = extOf(path)
     const format = formatOf(name)
-    if (format !== 'docx' && format !== 'pdf') {
-      return { result: fail(`${name}：仅支持 Word（.docx）与 PDF 文档`), session: null, doc: null }
+    if (format !== 'docx' && format !== 'pdf' && ext !== 'doc' && ext !== 'dot') {
+      return { result: fail(`${name}：仅支持 Word（.docx / .doc）与 PDF 文档`), session: null, doc: null }
     }
     const st = await fingerprint(path)
     if (!st) return { result: fail(missingSourceMessage(path)), session: null, doc: null }
-    const doc = await parseFile(path, name, format)
+    // 老式 .doc/.dot（OLE2）：先用 Word COM 转出临时 .docx 再解析；源路径保持不变
+    let readPath = path
+    if (format !== 'pdf' && await isLegacyDoc(path)) {
+      const converted = await getConverted(path)
+      if ('error' in converted) {
+        return { result: fail(`${name}：${converted.error}`), session: null, doc: null }
+      }
+      readPath = converted.path
+    }
+    const docFormat = format === 'pdf' ? 'pdf' : 'docx'
+    const doc = await parseFile(readPath, name, docFormat, path)
     const session: StudioSession = {
-      sourcePath: path, name, format,
+      sourcePath: path, name, format: docFormat,
       sourceMtime: st.mtimeMs, sourceSize: st.size,
     }
     // 打开源文件时清掉旧的工作副本指针；工作副本由 persistWorking 单独记录
@@ -158,7 +175,8 @@ export async function exportDoc(doc: DocIR, format: string): Promise<Result> {
   if (format === 'pdf' && doc.format === 'pdf') return fail('PDF 无需转换，也不能转换为 Word；请选择下载原文件')
   const source = doc.sourcePath
   if (!source) return fail('原文件不存在，无法下载')
-  const ext = format === 'pdf' || doc.format === 'pdf' ? 'pdf' : 'docx'
+  // 原文件下载按真实内容定扩展名：未修改的 .doc 保持 .doc，屏蔽后的工作副本是 .docx
+  const ext = format === 'pdf' || doc.format === 'pdf' ? 'pdf' : (extOf(source) || 'docx')
   // 工作副本沿用原文件名，但扩展名必须与实际下载内容一致（Word 转出的 PDF 尤其要注意）
   const defaultName = doc.name.replace(/\.[^.\\/]+$/, '') + '.' + ext
   let bytes: Uint8Array
@@ -166,7 +184,8 @@ export async function exportDoc(doc: DocIR, format: string): Promise<Result> {
     if (format === 'source' || doc.format === 'pdf') {
       bytes = await readBytes(source)
     } else if (doc.format === 'docx') {
-      const pdfPath = await docxToPdf(source, '')
+      // 老式 .doc 不能直接进 docx_to_pdf（Rust 侧会按 docx 复制），用转换后的 docx
+      const pdfPath = await docxToPdf(doc.renderPath || source, '')
       if (!pdfPath) throw new Error('当前环境无法生成 PDF，请确认已安装 Microsoft Word')
       bytes = await readBytes(pdfPath)
     } else {

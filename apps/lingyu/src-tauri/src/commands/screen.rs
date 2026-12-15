@@ -77,6 +77,8 @@ pub async fn start_region_snip(app: tauri::AppHandle) -> Result<(), String> {
     };
     let _ = win.set_position(PhysicalPosition::new(vx, vy));
     let _ = win.set_size(PhysicalSize::new(vw as u32, vh as u32));
+    // 全屏选区层同样是辅助浮层，不进 Alt+Tab / 任务视图
+    super::window::exclude_from_task_switcher(&win);
     let _ = win.show();
     let _ = win.set_focus();
     Ok(())

@@ -42,9 +42,16 @@ try {
   }
 
   # wdFormatPDF = 17
-  [ref]$pdfPath = $OutputPath
-  [ref]$pdfFormat = 17
-  $doc.SaveAs($pdfPath, $pdfFormat)
+  # Prefer ExportAsFixedFormat with CreateBookmarks=1 (heading bookmarks) so the
+  # Word Navigation Pane structure becomes the PDF outline. Fall back to SaveAs
+  # for engines (e.g. WPS) that do not accept the full parameter list.
+  try {
+    $doc.ExportAsFixedFormat($OutputPath, 17, $false, 0, 0, 1, 1, 0, $true, $true, 1, $true, $true, $false)
+  } catch {
+    [ref]$pdfPath = $OutputPath
+    [ref]$pdfFormat = 17
+    $doc.SaveAs($pdfPath, $pdfFormat)
+  }
 
   if (-not (Test-Path -LiteralPath $OutputPath)) {
     throw 'PDF output was not created: ' + $OutputPath

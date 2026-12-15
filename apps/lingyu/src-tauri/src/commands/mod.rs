@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod bg;
 pub mod clipboard;
 pub mod convert;
@@ -7,5 +8,6 @@ pub mod ocr;
 pub mod screen;
 pub mod storage;
 pub mod system;
+pub mod templates;
 pub mod vault;
 pub mod window;

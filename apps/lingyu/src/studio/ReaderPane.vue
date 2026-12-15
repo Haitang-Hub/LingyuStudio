@@ -7,7 +7,7 @@
 import { ref, computed, watch, shallowRef, onMounted, onUnmounted, nextTick } from 'vue'
 import { pdfjs } from '@lingyu/engine'
 import { readBytes } from '@lingyu/mask-core'
-import type { DocIR, DocBlock, DocTextItem } from '@lingyu/shared'
+import type { DocIR, DocBlock, DocHeadingHint, DocTextItem } from '@lingyu/shared'
 
 const props = defineProps<{
   doc: DocIR | null
@@ -77,6 +77,11 @@ interface ReadPara {
 }
 
 const normText = (t: string) => t.replace(/\s+/g, '')
+function headingHint(text: string): DocHeadingHint | undefined {
+  const key = normText(text)
+  if (!key) return undefined
+  return props.doc?.headingHints?.find((h) => normText(h.text) === key)
+}
 function matchOutline(pageIndex: number, text: string): boolean {
   const t = normText(text)
   if (!t) return false
@@ -89,15 +94,21 @@ function matchOutline(pageIndex: number, text: string): boolean {
 
 function textPageParas(pg: PageView, pageIndex: number): ReadPara[] {
   if (pg.blocks.length) {
-    return pg.blocks.map((b) => ({
-      heading: matchOutline(pageIndex, b.text), center: false, indent: false,
-      items: [{ text: b.text, start: 0, end: b.text.length, page: pageIndex }],
-    }))
+    return pg.blocks.map((b) => {
+      const hint = headingHint(b.text)
+      return {
+        heading: Boolean(hint) || matchOutline(pageIndex, b.text), center: hint?.center ?? false, indent: false,
+        items: [{ text: b.text, start: 0, end: b.text.length, page: pageIndex }],
+      }
+    })
   }
-  return (pg.text || '').split('\n').map((t) => ({
-    heading: matchOutline(pageIndex, t), center: false, indent: false,
-    items: [{ text: t, start: 0, end: t.length, page: pageIndex }],
-  }))
+  return (pg.text || '').split('\n').map((t) => {
+    const hint = headingHint(t)
+    return {
+      heading: Boolean(hint) || matchOutline(pageIndex, t), center: hint?.center ?? false, indent: false,
+      items: [{ text: t, start: 0, end: t.length, page: pageIndex }],
+    }
+  })
 }
 
 interface RowBox { x0: number; x1: number; yTop: number; fs: number; items: DocTextItem[] }
@@ -142,9 +153,10 @@ function groupPageParas(pg: PageView, pageIndex: number): ReadPara[] {
     if (!buf.length) return
     const first = buf[0]
     const joined = normText(buf.flatMap((r) => r.items).map((i) => i.text).join(''))
-    const heading = matchOutline(pageIndex, joined)
+    const hint = headingHint(joined)
+    const heading = Boolean(hint) || matchOutline(pageIndex, joined)
     const charW = (first.fs * ph) / pw
-    const center = buf.length === 1 && (first.x0 - marginX) > charW * 5 && (maxRight - first.x1) > charW * 5
+    const center = hint?.center ?? (buf.length === 1 && (first.x0 - marginX) > charW * 5 && (maxRight - first.x1) > charW * 5)
     const indent = !heading && !center && (first.x0 - marginX) > charW * 1.15
     paras.push({
       heading, center, indent,
@@ -153,16 +165,21 @@ function groupPageParas(pg: PageView, pageIndex: number): ReadPara[] {
     buf = []
   }
   contentRows.forEach((r, ri) => {
-    if (!ri) { buf.push(r); return }
-    const prev = contentRows[ri - 1]
-    const fs = Math.max(prev.fs, r.fs)
-    const charW = (fs * ph) / pw
-    const pitch = r.yTop - prev.yTop
-    const indentStart = (r.x0 - marginX) > charW * 1.15
-    const atMargin = (r.x0 - marginX) <= charW * 0.5
-    const prevShort = (maxRight - prev.x1) > charW * 2
-    if (indentStart || pitch > fs * 2.3 || (prevShort && atMargin)) flush()
+    // Word 原文标题独占一段，保证居中与加粗按原格式呈现
+    const rowIsHeading = Boolean(headingHint(normText(r.items.map((i) => i.text).join(''))))
+    if (rowIsHeading && buf.length) flush()
+    if (ri) {
+      const prev = contentRows[ri - 1]
+      const fs = Math.max(prev.fs, r.fs)
+      const charW = (fs * ph) / pw
+      const pitch = r.yTop - prev.yTop
+      const indentStart = (r.x0 - marginX) > charW * 1.15
+      const atMargin = (r.x0 - marginX) <= charW * 0.5
+      const prevShort = (maxRight - prev.x1) > charW * 2
+      if (indentStart || pitch > fs * 2.3 || (prevShort && atMargin)) flush()
+    }
     buf.push(r)
+    if (rowIsHeading) flush()
   })
   flush()
   return paras
@@ -400,5 +417,5 @@ onUnmounted(() => {
 .reader-pane { display: flex; flex-direction: column; flex: 1 1 0; min-width: 0; min-height: 0; background: #e9edf3; border-right: 1px solid #cdd6e2; }
 .reader-pane:last-child { border-right: none; }
 .pane-empty { flex: 1; display: grid; place-items: center; color: #94a3b8; font-size: 12px; }
-.pane-scroll { padding: 18px 18px 28px; }
+.pane-scroll { padding: 14px 12px 24px; }
 </style>

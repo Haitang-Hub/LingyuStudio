@@ -168,6 +168,19 @@ function exclusionRanges(text) {
   return out;
 }
 
+// 规范性文件文号不是案件案号：「中办发〔2015〕60号」「法发〔2016〕14号」
+// 「涟政发〔2026〕5号」是机关发文编号，不含案件当事人信息，项目自检文档
+// 明确列为「未变化」。案号模式的括号本身无法区分两者，因此按左侧发文代字
+// 做封闭类排除（政发/办发/法发/厅发…），不改案号正则、不放宽检察文书案号。
+// 「南检刑诉〔2026〕15号」等检刑诉案号仍按案号屏蔽。
+const DOC_ISSUE_PREFIX_RE = /(?:政发|办发|法发|厅发|委发|部发|会发|署发|局发|院发)$/;
+function isDocumentNumber(text, it) {
+  if (it.type !== 'caseNo') return false;
+  // 正则从年份括号起匹配，取括号左侧 8 字判断发文代字。
+  const before = text.slice(Math.max(0, it.start - 8), it.start);
+  return DOC_ISSUE_PREFIX_RE.test(before);
+}
+
 const PRIORITY = {
   caseNo: 0, idCard: 1, license: 2, uscc: 2, bank: 3, phone: 4,
   landline: 4, passport: 5, email: 6, im: 6, plate: 7,
@@ -291,7 +304,8 @@ export function detect(text, options: any = {}) {
   const items = detectStrong(source, toggles);
   items.push(...detectEntities(source, { ...options, toggles }));
   const excluded = exclusionRanges(source);
-  const filtered = items.filter((it) => !excluded.some(([a, b]) => it.start >= a && it.end <= b));
+  const filtered = items.filter((it) => !excluded.some(([a, b]) => it.start >= a && it.end <= b)
+    && !isDocumentNumber(source, it));
   const deduped = extendCasePrefixes(source, dedupe(filtered));
   const counts = {};
   for (const it of deduped) counts[it.type] = (counts[it.type] || 0) + 1;
