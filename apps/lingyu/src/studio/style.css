@@ -95,6 +95,25 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 }
 @keyframes spin { to { transform: rotate(360deg); } }
 .busy-disabled { pointer-events: none; opacity: .55; }
+
+/* 浏览页拖入反馈：遮罩覆盖内容区（不挡标题栏），提示条浮在底部 */
+.viewer-drop {
+  position: absolute; inset: 46px 0 0; z-index: 60;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
+  background: rgba(212, 222, 235, .92); backdrop-filter: blur(3px); pointer-events: none;
+  animation: vd-fade .16s ease-out;
+}
+.viewer-drop-glyph { width: 62px; height: 62px; display: grid; place-items: center; border-radius: 18px; background: #fff; color: var(--accent); box-shadow: 0 14px 30px rgba(15, 23, 42, .13); }
+.viewer-drop strong { font-size: 15px; color: #1f3b52; }
+.viewer-drop span { font-size: 11px; color: var(--muted); }
+@keyframes vd-fade { from { opacity: 0 } to { opacity: 1 } }
+.viewer-drop-notice {
+  position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); z-index: 61;
+  max-width: 80%; padding: 7px 12px; border-radius: 8px; font-size: 11.5px;
+  background: #fff; border: 1px solid var(--border); box-shadow: 0 6px 18px rgba(15, 23, 42, .1);
+}
+.viewer-drop-notice.error { border-color: var(--red); color: var(--red); }
+
 .sep { width: 1px; height: 20px; background: var(--border); margin: 0 5px; }
 .icon-btn { border: none; background: transparent; color: var(--muted); border-radius: 6px; width: 30px; height: 30px; display: inline-grid; place-items: center; }
 .icon-btn:hover:not(:disabled) { background: var(--accent-soft); color: var(--accent); }
@@ -349,6 +368,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 .empty-glyph { display: grid; place-items: center; color: inherit; margin-bottom: 16px; }
 .stage-empty h2 { margin: 0 0 6px; font-size: 16px; font-weight: 500; color: var(--text); }
 .stage-empty p { margin: 0 0 20px; font-size: 12px; }
+.stage-empty p.empty-drop-hint { margin-top: -12px; margin-bottom: 20px; color: var(--accent); }
 .empty-actions { display: flex; gap: 8px; }
 .empty-actions button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 7px 12px; border: 1px solid var(--border); border-radius: 7px; background: #fff; color: #475569; font-size: 12px; }
 .empty-actions button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
@@ -598,6 +618,24 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
   font-weight: 600;
   margin: .2em 0 1.3em;
 }
+/* 表单类 Word：按原表格行与单元格还原阅读视图，字段名与填写值保持对应 */
+.read-para.read-table-row {
+  display: grid;
+  margin: 0 0 .35em;
+  border: 1px solid var(--border-strong);
+  border-bottom: 0;
+  line-height: 1.7;
+  text-align: left;
+}
+.read-cell {
+  display: block;
+  min-width: 0;
+  padding: 3px 8px;
+  border-right: 1px solid var(--border-strong);
+  border-bottom: 1px solid var(--border-strong);
+  overflow-wrap: anywhere;
+}
+.read-cell:last-child { border-right: 0; }
 .read-seg { white-space: pre-wrap; word-break: break-word; }
 .read-seg.read-hit { background: #ffef9e; border-radius: 2px; box-shadow: 0 0 0 2px #ffef9e; }
 .read-seg.search-current { background: #ffd968; border-radius: 2px; box-shadow: 0 0 0 3px #ffd968; }

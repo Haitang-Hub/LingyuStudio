@@ -74,6 +74,8 @@ interface ReadPara {
   center: boolean
   indent: boolean
   items: ReadSegSource[]
+  /** 表格行单元格，对比栏同样按表格结构展示 */
+  cells?: string[]
 }
 
 const normText = (t: string) => t.replace(/\s+/g, '')
@@ -194,7 +196,42 @@ function canStitch(prev: ReadPara, next: ReadPara): boolean {
   if (next.heading || next.center || next.indent) return false
   return paraEndsOpen(prev)
 }
+/** Word 表单：用 OOXML 阅读单元还原表格行，避免对比栏也把表单拉平 */
+function unitsParas(units: NonNullable<DocIR['readingUnits']>, pageList: PageView[]): ReadPara[] {
+  const out: ReadPara[] = []
+  let cursor = 0
+  const locate = (text: string): number => {
+    const key = text.replace(/\s+/g, '').slice(0, 12)
+    if (!key) return Math.min(cursor, Math.max(0, pageList.length - 1))
+    for (let step = 0; step < pageList.length; step++) {
+      const p = (cursor + step) % pageList.length
+      if ((pageList[p]?.text ?? '').replace(/\s+/g, '').includes(key)) {
+        cursor = p
+        return p
+      }
+    }
+    return Math.min(cursor, Math.max(0, pageList.length - 1))
+  }
+  for (const unit of units) {
+    const page = locate(unit.text)
+    if (unit.kind === 'table' && unit.cells?.length) {
+      out.push({
+        heading: false, center: false, indent: false, cells: unit.cells,
+        items: unit.cells.map((text, i) => ({ text, start: i, end: i + text.length, page })),
+      })
+    } else if (unit.text) {
+      out.push({
+        heading: false, center: false, indent: false,
+        items: [{ text: unit.text, start: 0, end: unit.text.length, page }],
+      })
+    }
+  }
+  return out
+}
+
 const readView = computed<ReadPara[]>(() => {
+  const units = props.doc?.readingUnits
+  if (units?.length) return unitsParas(units, pages.value)
   const lists = pages.value.map((pg, pageIndex) =>
     pg.textItems?.length && pg.width && pg.height ? groupPageParas(pg, pageIndex) : textPageParas(pg, pageIndex))
   const out: ReadPara[] = []
@@ -405,8 +442,14 @@ onUnmounted(() => {
     </div>
     <div v-else ref="scrollEl" class="reader-scroll read-scroll pane-scroll">
       <div class="read-article" :style="{ fontSize: `${(16 * zoom).toFixed(1)}px` }">
-        <p v-for="(para, pi) in readView" :key="pi" class="read-para" :data-para="pi"
-          :class="{ 'read-heading': para.heading, 'read-center': para.center, 'read-indent': para.indent }">{{ para.items.map((it) => it.text).join('') }}</p>
+        <template v-for="(para, pi) in readView" :key="pi">
+          <div v-if="para.cells?.length" class="read-para read-table-row" :data-para="pi"
+            :style="{ gridTemplateColumns: `repeat(${para.cells.length}, minmax(0, 1fr))` }">
+            <span v-for="(cell, ci) in para.cells" :key="ci" class="read-cell">{{ cell }}</span>
+          </div>
+          <p v-else class="read-para" :data-para="pi"
+            :class="{ 'read-heading': para.heading, 'read-center': para.center, 'read-indent': para.indent }">{{ para.items.map((it) => it.text).join('') }}</p>
+        </template>
         <div v-if="!readView.length" class="reader-empty">没有可显示的文本</div>
       </div>
     </div>

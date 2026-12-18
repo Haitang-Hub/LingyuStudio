@@ -72,11 +72,25 @@ export interface DocOutlineItem {
   rects?: NormalizedRect[]
 }
 
+/**
+ * Word 阅读视图的结构化单元：从 OOXML 直接解析，按文档顺序给出段落与表格行。
+ * 表格行保留单元格边界，避免阅读视图把表单拉成一长串无结构的段落。
+ */
+export interface DocReadingUnit {
+  kind: 'paragraph' | 'table'
+  /** 段落全文；表格行是各单元格文本按序拼接（仅用于页码定位） */
+  text: string
+  /** kind === 'table' 时为该行各单元格文本 */
+  cells?: string[]
+}
+
 export interface DocIR {
   id: string
   name: string
   format: string
   blocks: DocBlock[]
+  /** Word 表格类文档的结构化阅读单元；存在时阅读视图优先按它渲染 */
+  readingUnits?: DocReadingUnit[]
   /** 真实页面；文本类格式留空，由 blocks 虚拟分页 */
   pages?: DocPage[]
   /** 识别出的文档目录（PDF 书签或标题推断） */

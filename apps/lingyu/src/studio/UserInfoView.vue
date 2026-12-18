@@ -8,12 +8,12 @@ import {
 import {
   FilePlus2, FileText, X, Search, UserRoundSearch,
   AlertTriangle, CheckCircle2, MapPin, Layers3, ChevronLeft, ChevronRight, Scale,
-  Replace, Wand2, Undo2, FolderOpen, ChevronDown, ChevronUp, Pencil,
+  Replace, Wand2, Undo2, FolderOpen, ChevronDown, ChevronUp,
 } from 'lucide-vue-next'
 import { ingestFile, ingestBytes } from './ai/ingest'
 import { collectDropped, foldersNotice, listNames, extOfName } from './dropFiles'
 import {
-  extractUserInfo, mergeResults, FIELD_LABELS, hasConflict, buildUserInfoCsv, PERSON_FIELD_ORDER,
+  extractUserInfo, mergeResults, hasConflict, buildUserInfoCsv,
   buildReplacementRows, placeholderFor, replacementPairs, applyTextReplacements,
   type ExtractResult, type FieldValue, type ExtractedPerson, type CaseFact, type ReplacementRow,
 } from './userinfo/extract'
@@ -40,7 +40,6 @@ const SUPPORTED = [
   'docx', 'doc', 'dot', 'pdf', 'txt', 'md', 'csv', 'json', 'xml', 'log',
   'xlsx', 'xlsm', 'xls', 'png', 'jpg', 'jpeg', 'bmp', 'webp',
 ]
-const PERSON_FIELDS = PERSON_FIELD_ORDER
 const PREVIEW_PAGE = 80
 
 const sources = ref<SourceDoc[]>([])
@@ -50,6 +49,14 @@ const query = ref('')
 const previewPage = ref(0)
 const focusLine = ref<number | null>(null)
 const previewBody = ref<HTMLElement | null>(null)
+/** 原文预览：可隐藏；点任意定位入口自动唤出 */
+const showPreview = ref(true)
+
+/** 多处出现时的跳转列表（上一个/下一个），每项 = 一次出现位置 */
+interface JumpOccurrence { where: string; doc: string; lineNo: number }
+const jumpList = ref<JumpOccurrence[]>([])
+const jumpIndex = ref(0)
+const jumpLabel = ref('')
 const busy = ref('')
 const notice = ref<{ text: string; kind: 'ok' | 'error' } | null>(null)
 const dragging = ref(false)
@@ -63,7 +70,6 @@ const replaceCard = ref<HTMLElement | null>(null)
 const replaceBusy = ref('')
 const undoSnapshot = ref<Array<{ id: number; text: string; result: ExtractResult }> | null>(null)
 const TEXT_EXTS = new Set(['txt', 'md', 'csv', 'json', 'xml', 'log'])
-const sourceTexts = computed(() => sources.value.map((s) => s.text))
 
 interface ReplaceGroup { id: string; name: string; roles: string; rows: ReplacementRow[] }
 const replaceGroups = computed<ReplaceGroup[]>(() => {
@@ -76,11 +82,10 @@ const replaceGroups = computed<ReplaceGroup[]>(() => {
   return [...map.values()]
 })
 const activePairs = computed(() => replacementPairs(replaceRows.value))
-/** 预计改动量：用本页已解析的文本估算，docx 以跨 run 匹配为准，故标「约」 */
+/** 预计改动量：只按当前所选文档的文本估算（替换范围=当前文档），docx 以跨 run 匹配为准，故标「约」 */
 const plannedHits = computed(() =>
-  sources.value.reduce((n, s) => n + applyTextReplacements(s.text, activePairs.value).count, 0))
-const affectedDocs = computed(() =>
-  sources.value.filter((s) => applyTextReplacements(s.text, activePairs.value).count > 0).length)
+  activeSource.value ? applyTextReplacements(activeSource.value.text, activePairs.value).count : 0)
+const affectedDocs = computed(() => (activeSource.value && plannedHits.value > 0 ? 1 : 0))
 const plannedValues = computed(() => new Set(activePairs.value.map((p) => p.from)).size)
 /** 同一原文取值出现在多个字段且目标不同时，界面提示按首条替换 */
 const duplicateTargets = computed(() => {
@@ -111,10 +116,6 @@ function setAllGroups(open: boolean): void {
 }
 function jumpToReplace(): void {
   void nextTick(() => replaceCard.value?.scrollIntoView({ behavior: 'smooth', block: 'start' }))
-}
-function jumpToPersonReplace(p: ExtractedPerson): void {
-  replaceExpanded.value = { ...replaceExpanded.value, [p.id]: true }
-  jumpToReplace()
 }
 
 function fillPlaceholders(): void {
@@ -171,63 +172,46 @@ async function readableSource(s: SourceDoc): Promise<{ path: string; kind: 'docx
 }
 
 /**
- * 批量替换并另存：所有产物写到用户选择的目录（xxx_已替换.ext），原文件永不覆盖。
- * 成功后把同样的替换同步到本页纯文本并重新提取，右栏人员卡片与左栏原文预览立即反映新值；
+ * 批量替换并另存：只处理「当前所选文档」，产物写到用户选择的目录（xxx_已替换.ext），原文件永不覆盖。
+ * 成功后把同样的替换同步到本页该文档文本并重新提取，中栏核对与右栏人员立即反映新值；
  * 保留一份快照可撤销「本页」改动，已落盘的副本不受影响。
  */
 async function applyBatchReplace(): Promise<void> {
   const pairs = activePairs.value
   if (!pairs.length) { message('请先填写「替换为」，或点「生成脱敏占位符 / 采用首选值」', 'error'); return }
-  if (!sources.value.length) { message('请先添加文档', 'error'); return }
+  const s = activeSource.value
+  if (!s) { message('请先选择文档', 'error'); return }
   const picked = await open({ directory: true, multiple: false, title: '选择替换后文档的保存目录' })
   const outDir = Array.isArray(picked) ? picked[0] : picked
   if (!outDir) return
 
-  replaceBusy.value = '正在批量替换并另存副本…'
-  const snapshot = sources.value.map((s) => ({ id: s.id, text: s.text, result: s.result }))
-  let saved = 0, total = 0
-  const savedIds = new Set<number>()
-  const notes: string[] = []
+  replaceBusy.value = '正在替换并另存副本…'
+  const snapshot = [{ id: s.id, text: s.text, result: s.result }]
   try {
-    for (const s of sources.value) {
-      try {
-        const src = await readableSource(s)
-        if (src.kind === 'other') { notes.push(`${s.name}：.${src.outExt} 暂不支持文本替换`); continue }
-        const stem = s.name.replace(/\.[^.\\/]+$/, '')
-        const out = join(outDir, `${stem}_已替换.${src.outExt}`)
-        if (src.kind === 'docx') {
-          const r = await replaceDocxTextPairsFile(src.path, pairs, out)
-          if (!r.ok) { notes.push(`${s.name}：${r.reason || '替换失败'}`); continue }
-          total += r.count || 0
-        } else {
-          const t = await readText(src.path)
-          const res = applyTextReplacements(t.text, pairs)
-          if (!res.count) { notes.push(`${s.name}：未找到要替换的文本`); continue }
-          await writeText(out, res.text, t.encoding, t.bom)
-          total += res.count
-        }
-        saved++
-        savedIds.add(s.id)
-      } catch (e) {
-        notes.push(`${s.name}：${e instanceof Error ? e.message : String(e)}`)
-      }
+    const src = await readableSource(s)
+    if (src.kind === 'other') { message(`.${src.outExt} 暂不支持文本替换`, 'error'); return }
+    const stem = s.name.replace(/\.[^.\\/]+$/, '')
+    const out = join(outDir, `${stem}_已替换.${src.outExt}`)
+    let total = 0
+    if (src.kind === 'docx') {
+      const r = await replaceDocxTextPairsFile(src.path, pairs, out)
+      if (!r.ok) { message(`替换失败：${r.reason || '未知原因'}`, 'error'); return }
+      total = r.count || 0
+    } else {
+      const t = await readText(src.path)
+      const res = applyTextReplacements(t.text, pairs)
+      if (!res.count) { message('当前文档未找到要替换的文本', 'error'); return }
+      await writeText(out, res.text, t.encoding, t.bom)
+      total = res.count
     }
-    if (!saved) {
-      message(`没有生成任何副本：${notes.join('；')}`, 'error')
-      return
-    }
-    // 只同步真正生成了副本的文档，避免 PDF 等未改写文件却显示已替换的假象
-    for (const s of sources.value) {
-      if (!savedIds.has(s.id)) continue
-      const res = applyTextReplacements(s.text, pairs)
-      if (!res.count) continue
-      s.text = res.text
-      s.result = extractUserInfo(s.text, s.name)
-    }
+    // 同步本页当前文档的纯文本并重新提取
+    const res = applyTextReplacements(s.text, pairs)
+    if (res.count) { s.text = res.text; s.result = extractUserInfo(s.text, s.name) }
     undoSnapshot.value = snapshot
     clearReplaceTargets()
-    const tail = notes.length ? `；${notes[0]}${notes.length > 1 ? ` 等 ${notes.length} 项未处理` : ''}` : ''
-    message(`已另存 ${saved} 份副本到 ${outDir}，共替换 ${total} 处；本页结果已同步更新${tail}`)
+    message(`已另存「${s.name}」的副本到 ${outDir}，替换 ${total} 处；本页结果已同步更新`)
+  } catch (e) {
+    message(`替换失败：${e instanceof Error ? e.message : String(e)}`, 'error')
   } finally {
     replaceBusy.value = ''
   }
@@ -258,21 +242,28 @@ function message(text: string, kind: 'ok' | 'error' = 'ok'): void {
   if (text) noticeTimer = window.setTimeout(() => { notice.value = null }, 6000)
 }
 
+/** 跨文档合并结果：仅用于导出 CSV（导出仍是全部文档） */
 const merged = computed(() => mergeResults(sources.value.map((s) => s.result)))
+const activeSource = computed(() => sources.value.find((s) => s.id === activeId.value) || sources.value[0] || null)
+/** 当前所选文档的提取结果：中栏核对/替换、右栏人员均以此为准 */
+const activeResult = computed<ExtractResult>(() =>
+  activeSource.value?.result ?? { persons: [], facts: [], conflicts: [], recordCount: 0, deduped: 0 })
+const activeTexts = computed(() => (activeSource.value ? [activeSource.value.text] : []))
 
-/** 提取结果变化时重建替换行，保留用户已填的目标值与勾选状态 */
-watch([merged, sourceTexts], () => {
+/** 当前文档结果/文本变化时重建替换行；同文档重提保留已填目标值，切换文档则清空 */
+watch([activeResult, activeTexts], () => {
   const prev = new Map(replaceRows.value.map((r) => [r.id, r]))
-  replaceRows.value = buildReplacementRows(merged.value.persons, sourceTexts.value)
+  replaceRows.value = buildReplacementRows(activeResult.value.persons, activeTexts.value)
     .map((r) => {
       const old = prev.get(r.id)
       return old ? { ...r, target: old.target, enabled: old.enabled } : r
     })
 }, { immediate: true })
 
+/** 右栏人员列表 = 当前所选文档识别出的人员（整页跟随左栏选择） */
 const persons = computed(() => {
   const q = query.value.trim().toLowerCase()
-  const list = merged.value.persons
+  const list = activeResult.value.persons
   if (!q) return list
   return list.filter((p) =>
     p.name.toLowerCase().includes(q)
@@ -280,14 +271,11 @@ const persons = computed(() => {
     || p.documents.some((d) => d.toLowerCase().includes(q))
     || Object.values(p.fields).some((vals) => vals.some((v) => v.value.toLowerCase().includes(q))))
 })
+/** 选中人员从当前文档人员里按 id 命中，列表为空时取当前文档第一位 */
 const selectedPerson = computed<ExtractedPerson | null>(() =>
-  merged.value.persons.find((p) => p.id === selectedPersonId.value) || persons.value[0] || null)
-const conflicts = computed(() => merged.value.conflicts)
-const personConflicts = computed(() => {
-  const name = selectedPerson.value?.name
-  return name ? conflicts.value.filter((c) => c.scope === 'person' && c.subject === name) : []
-})
-const activeSource = computed(() => sources.value.find((s) => s.id === activeId.value) || sources.value[0] || null)
+  activeResult.value.persons.find((p) => p.id === selectedPersonId.value) || persons.value[0] || null)
+/** 前后不匹配只显示当前所选文档内的不一致 */
+const conflicts = computed(() => activeResult.value.conflicts)
 /** 原文行保留真实段号，与抽取器标注的「第 N 段」一一对应 */
 const allPreviewLines = computed(() =>
   (activeSource.value?.text || '').replace(/\r/g, '').split('\n')
@@ -342,51 +330,107 @@ function whereInDoc(v: FieldValue, doc: string): string {
   return v.where.find((w) => docName(w) === doc) || v.where[0] || ''
 }
 
-/** 人员字段在详情里的显示顺序，冲突项单独标记 */
-function fieldRows(p: ExtractedPerson): Array<{ key: string; label: string; values: FieldValue[]; conflict: boolean }> {
-  return Object.entries(p.fields)
-    .filter(([key]) => key !== 'name')
-    .map(([key, values]) => ({
-      key,
-      label: FIELD_LABELS[key] || key,
-      values,
-      conflict: hasConflict(key, values),
-    }))
-    .sort((a, b) => {
-      const ai = PERSON_FIELDS.indexOf(a.key), bi = PERSON_FIELDS.indexOf(b.key)
-      return (ai < 0 ? 999 : ai) - (bi < 0 ? 999 : bi)
-    })
+/** 左栏卡片展示用：案件要素取出现次数最多的主值（同名合并后按频次排序，取首个） */
+function factMainValue(f: CaseFact): string {
+  return f.values[0]?.value || ''
+}
+/** 左栏卡片展示用：前 n 项案件要素 */
+function cardFacts(s: SourceDoc): CaseFact[] {
+  return s.result.facts.slice(0, 5)
+}
+/** 左栏卡片展示用：人员姓名 + 首个身份 */
+function cardPersons(s: SourceDoc): Array<{ id: string; name: string; role: string }> {
+  return s.result.persons.slice(0, 8).map((p) => ({ id: p.id, name: p.name, role: p.roles[0] || '' }))
 }
 
 function focusPerson(subject: string): void {
-  const p = merged.value.persons.find((x) => x.name === subject)
+  const p = activeResult.value.persons.find((x) => x.name === subject)
   if (!p) return
   selectedPersonId.value = p.id
   query.value = ''
-  document.querySelector('.pane-people')?.scrollTo({ top: 0, behavior: 'smooth' })
+}
+
+/** 点右栏人员：选中该人，并以他的全部出现位置建立跳转序列、唤出原文预览 */
+function selectPerson(p: ExtractedPerson): void {
+  selectedPersonId.value = p.id
+  locateWhere(p.where, undefined, `${p.name} · 出现位置`)
 }
 
 function selectSource(id: number): void {
   activeId.value = id
   previewPage.value = 0
   focusLine.value = null
+  jumpList.value = []
+  jumpIndex.value = -1
+  jumpLabel.value = ''
+  // 整页跟随所选文档：切换后清空关键词并选中该文档第一位人员
+  query.value = ''
+  const doc = sources.value.find((s) => s.id === id)
+  selectedPersonId.value = doc?.result.persons[0]?.id || ''
 }
 
-/** 点击冲突取值 / 案件要素出处，跳到左栏对应文档的对应段落 */
-function locateWhere(where: string, subject?: string): void {
+/** 把「文档 · 环节 · 第N段」的出处串解析成可定位的文档名 + 段号 */
+function parseWhere(where: string): { doc: string; no: number } {
   const m = /^(.*?) · .*? · 第(\d+)段$/.exec(where)
-  const target = m?.[1] || docName(where)
+  const doc = m?.[1] || docName(where)
   const no = Number(m?.[2] || 0)
-  const src = sources.value.find((s) => s.name === target)
-  if (src) {
-    if (activeId.value !== src.id) selectSource(src.id)
-    const idx = allPreviewLines.value.findIndex((l) => l.no === no)
-    if (idx >= 0) {
-      previewPage.value = Math.floor(idx / PREVIEW_PAGE)
-      focusLine.value = no
-    } else focusLine.value = null
+  return { doc, no }
+}
+
+/** 依据出处列表构建跳转序列，并把预览定位到指定下标（默认第 0 个） */
+function buildJump(wheres: string[], clicked?: string, label = ''): void {
+  const seen = new Set<string>()
+  const list: JumpOccurrence[] = []
+  for (const w of whereList(wheres)) {
+    const { doc, no } = parseWhere(w)
+    if (!sources.value.some((s) => s.name === doc) || !no) continue
+    const key = `${doc}#${no}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    list.push({ where: w, doc, lineNo: no })
   }
-  if (subject && subject !== '案件信息') focusPerson(subject)
+  jumpList.value = list
+  jumpLabel.value = label
+  if (!list.length) { jumpIndex.value = -1; focusLine.value = null; return }
+  const at = clicked ? list.findIndex((o) => parseWhere(o.where).doc === parseWhere(clicked).doc && o.lineNo === parseWhere(clicked).no) : 0
+  focusOccurrence(at >= 0 ? at : 0)
+}
+
+/** 定位到跳转序列中的某一项：切文档、翻页、高亮；并唤出原文预览 */
+function focusOccurrence(index: number): void {
+  if (!jumpList.value.length) return
+  const i = (index + jumpList.value.length) % jumpList.value.length
+  jumpIndex.value = i
+  const occ = jumpList.value[i]
+  const src = sources.value.find((s) => s.name === occ.doc)
+  if (!src) return
+  showPreview.value = true
+  if (activeId.value !== src.id) {
+    activeId.value = src.id
+    previewPage.value = 0
+    focusLine.value = null
+  }
+  const idx = allPreviewLines.value.findIndex((l) => l.no === occ.lineNo)
+  if (idx >= 0) {
+    previewPage.value = Math.floor(idx / PREVIEW_PAGE)
+    focusLine.value = occ.lineNo
+  } else focusLine.value = null
+}
+
+function nextOccurrence(): void { if (jumpList.value.length) focusOccurrence(jumpIndex.value + 1) }
+function prevOccurrence(): void { if (jumpList.value.length) focusOccurrence(jumpIndex.value - 1) }
+
+/**
+ * 统一入口：点人员 / 出处 / 字段取值 / 替换取值时，收集该内容的所有出现位置，
+ * 唤出原文预览并可用「上一个 / 下一个」逐个跳转。
+ */
+function locateWhere(wheres: string | string[], subject?: string, label?: string, clicked?: string): void {
+  const list = Array.isArray(wheres) ? wheres : [wheres]
+  if (subject && subject !== '案件信息') {
+    const p = activeResult.value.persons.find((x) => x.name === subject)
+    if (p) selectedPersonId.value = p.id
+  }
+  buildJump(list, clicked || (typeof wheres === 'string' ? wheres : undefined), label || subject || '')
 }
 
 watch([previewPage, focusLine, activeId], async () => {
@@ -452,7 +496,7 @@ async function addSources(items: SourceInput[]): Promise<void> {
         message(`${src.name}：${e instanceof Error ? e.message : String(e)}`, 'error')
       }
     }
-    if (added && !selectedPersonId.value) selectedPersonId.value = merged.value.persons[0]?.id || ''
+    if (added && !selectedPersonId.value) selectedPersonId.value = activeResult.value.persons[0]?.id || ''
   } finally {
     busy.value = ''
   }
@@ -657,7 +701,7 @@ onBeforeUnmount(() => {
     <span>支持 Word / PDF / 表格 / 文本 / 图片；可一次拖入多份文档</span>
   </div>
 
-  <!-- 左栏：文档 + 原文预览（点击中栏出处可跳转定位） -->
+  <!-- 左栏：仅文档列表（选择后中栏显示该文档原文与 extracted 信息） -->
   <aside v-if="!props.queueCollapsed" class="pane pane-docs">
     <div class="pane-head">
       <div class="pane-title"><FileText :size="14" /><strong>文档</strong><span class="cnt">{{ sources.length }}</span></div>
@@ -668,27 +712,19 @@ onBeforeUnmount(() => {
         <div class="source-top"><FileText :size="13" /><span class="source-name" :title="s.path">{{ s.name }}</span>
           <button class="source-del" title="移除" @click.stop="removeSource(s.id)"><X :size="11" /></button></div>
         <div class="source-meta">{{ s.result.persons.length }} 人 · 合并 {{ s.result.deduped }} 条 · {{ s.result.conflicts.length }} 处不一致</div>
+        <div v-if="cardFacts(s).length" class="sc-facts">
+          <div v-for="f in cardFacts(s)" :key="f.key" class="sc-fact">
+            <span class="sc-fact-k">{{ f.label }}</span><span class="sc-fact-v" :title="factMainValue(f)">{{ factMainValue(f) || '—' }}</span>
+          </div>
+        </div>
+        <div v-if="cardPersons(s).length" class="sc-people">
+          <span v-for="p in cardPersons(s)" :key="p.id" class="sc-person" :title="p.role || p.name">{{ p.name }}</span>
+          <span v-if="s.result.persons.length > 8" class="sc-more">+{{ s.result.persons.length - 8 }} 人</span>
+        </div>
+        <div v-if="!cardFacts(s).length && !cardPersons(s).length" class="sc-none">未提取到案件要素或人员</div>
       </div>
       <div v-if="!sources.length" class="side-empty">尚未添加文档<br />可直接拖入，或从顶栏「添加文档」选择</div>
     </div>
-
-    <template v-if="activeSource">
-      <div class="preview-head">
-        <span>原文预览</span>
-        <span class="preview-nav">
-          <button :disabled="previewPage <= 0" title="上一页" @click="previewPage--"><ChevronLeft :size="13" /></button>
-          <em>{{ previewPage + 1 }}/{{ previewTotalPages }}</em>
-          <button :disabled="previewPage + 1 >= previewTotalPages" title="下一页" @click="previewPage++"><ChevronRight :size="13" /></button>
-        </span>
-      </div>
-      <div ref="previewBody" class="preview-body">
-        <div v-for="line in previewLines" :key="line.no" class="preview-line"
-          :class="{ hit: isHighlighted(line.text), target: line.no === focusLine }">
-          <span class="line-no">{{ line.no }}</span><span class="line-text">{{ line.text }}</span>
-        </div>
-      </div>
-      <div class="preview-foot">蓝色高亮为定位段落，黄色高亮含当前人员姓名</div>
-    </template>
   </aside>
 
   <!-- 中栏：一致性核对 + 人员信息批量替换（本页所有改动都在这里完成） -->
@@ -698,30 +734,48 @@ onBeforeUnmount(() => {
       <div class="tb-stats">
         <span v-if="conflicts.length" class="warn"><AlertTriangle :size="12" /> {{ conflicts.length }} 处不一致</span>
         <span v-else-if="sources.length" class="ok"><CheckCircle2 :size="12" /> 未发现不一致</span>
-        <span><b>{{ sources.length }}</b> 文档</span>
-        <span><b>{{ merged.persons.length }}</b> 人</span>
-        <span><b>{{ merged.deduped }}</b> 重复合并</span>
+        <span><b>{{ persons.length }}</b> 人</span>
+        <span><b>{{ activeResult.deduped }}</b> 重复合并</span>
       </div>
     </header>
 
-    <div class="main-body" :class="{ empty: !sources.length }">
-      <div v-if="conflicts.length" class="conflict-banner">
-        <AlertTriangle :size="15" />
-        <span>发现 {{ conflicts.length }} 处前后不匹配：{{ conflicts.slice(0, 2).map((c) => `${c.subject}·${c.field}`).join('、') }}{{ conflicts.length > 2 ? ' 等' : '' }}；点击出处可跳到原文。</span>
-      </div>
-      <div v-else-if="sources.length" class="ok-banner"><CheckCircle2 :size="15" /> 已核对全部字段，未发现前后不匹配</div>
+    <!-- 定位工具条：原文预览开关 + 多处出现的上一个/下一个跳转 -->
+    <div v-if="sources.length" class="viewbar">
+      <button class="vb-chip" :class="{ on: showPreview }" title="显示/隐藏原文预览" @click="showPreview = !showPreview">
+        <FileText :size="12" /> 原文预览
+      </button>
+      <template v-if="jumpList.length">
+        <span class="vb-sep"></span>
+        <span class="vb-jump-label" :title="jumpLabel">{{ jumpLabel || '出现位置' }}</span>
+        <button class="vb-step" :disabled="jumpIndex <= 0" title="上一个位置" @click="prevOccurrence"><ChevronLeft :size="12" /> 上一个</button>
+        <em class="vb-pos">{{ jumpIndex + 1 }}/{{ jumpList.length }}</em>
+        <button class="vb-step" :disabled="jumpIndex >= jumpList.length - 1" title="下一个位置" @click="nextOccurrence">下一个 <ChevronRight :size="12" /></button>
+      </template>
+      <span class="vb-spacer"></span>
+      <span class="vb-hint">点人员 / 出处 / 取值即可定位原文</span>
+    </div>
 
+    <div class="main-body" :class="{ empty: !sources.length }">
       <div v-if="!sources.length" class="big-empty">
         <div class="empty-glyph"><UserRoundSearch :size="34" /></div>
         <h3>添加文书，自动提取人员并核对一致性</h3>
-        <p>可直接把 Word / PDF / 表格拖入窗口。左栏看原文、中栏核对前后表述并批量替换人员信息、右栏看去重后的人员与字段；同一人跨文书会合并并标注出现位置。</p>
+        <p>可直接把 Word / PDF / 表格拖入窗口。左栏点选文档后，中栏核对与批量替换、右栏人员都只显示这份文档的内容；原文预览按需唤出，点人员或出处即可定位，多次出现可用「上一个 / 下一个」逐个跳转。</p>
         <button class="btn primary" @click="openAddPicker"><FilePlus2 :size="14" /> 添加文档</button>
       </div>
 
       <template v-else>
+        <!-- 左右分区：左=核对替换工作区，右=可隐藏的原文预览 -->
+        <div class="workarea" :class="{ 'preview-hidden': !showPreview }">
+        <div class="main-scroll">
+        <div v-if="conflicts.length" class="conflict-banner">
+          <AlertTriangle :size="15" />
+          <span>当前文档发现 {{ conflicts.length }} 处前后不匹配：{{ conflicts.slice(0, 2).map((c) => `${c.subject}·${c.field}`).join('、') }}{{ conflicts.length > 2 ? ' 等' : '' }}；点击出处可跳到下方核对列表。</span>
+        </div>
+        <div v-else class="ok-banner"><CheckCircle2 :size="15" /> 已核对全部字段，未发现前后不匹配</div>
+
         <section class="card">
           <div class="card-head">
-            <div><h3>前后不匹配</h3><span class="role-line">人员字段按人核对 · 案件要素按单份文书核对</span></div>
+            <div><h3>前后不匹配</h3><span class="role-line">当前文档内人员字段与案件要素逐项核对</span></div>
             <span class="count-badge" :class="{ warn: conflicts.length }">{{ conflicts.length }} 处</span>
           </div>
           <div v-if="!conflicts.length" class="check-ok"><CheckCircle2 :size="24" /><b>未发现前后不匹配</b><span>同一人员与同一文书内的要素取值均一致</span></div>
@@ -738,8 +792,8 @@ onBeforeUnmount(() => {
               <div v-for="(v, vi) in c.values" :key="vi" class="value-row">
                 <span class="value-badge">值 {{ vi + 1 }}</span>
                 <b class="value-text">{{ v.value }}</b>
-                <button v-for="w in whereList(v.where)" :key="w" class="where-link" title="定位到原文"
-                  @click.stop="locateWhere(w, c.subject)"><MapPin :size="10" /> {{ w }}</button>
+                <button v-for="w in whereList(v.where)" :key="w" class="where-link" title="定位到原文，可逐个跳转"
+                  @click.stop="locateWhere(v.where, c.subject, `${c.subject} · ${v.value}`, w)"><MapPin :size="10" /> {{ w }}</button>
                 <button v-if="c.scope === 'person'" class="adopt-btn" title="用这个取值统一替换原文中的其他取值"
                   @click.stop="adoptValue(c.subject, c.field, v.value)"><Replace :size="10" /> 采用并替换</button>
               </div>
@@ -788,7 +842,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="replace-foot">
             <div class="replace-summary">
-              将替换 <b>{{ plannedValues }}</b> 个取值 · 约 <b>{{ plannedHits }}</b> 处 · 影响 <b>{{ affectedDocs }}</b> 份文档
+              当前文档将替换 <b>{{ plannedValues }}</b> 个取值 · 约 <b>{{ plannedHits }}</b> 处 · 影响 <b>{{ affectedDocs }}</b> 份文档
               <span v-if="!activePairs.length" class="replace-hint">填写「替换为」后可另存</span>
             </div>
             <div class="replace-actions">
@@ -800,17 +854,17 @@ onBeforeUnmount(() => {
           </div>
         </section>
 
-        <section v-if="merged.facts.length" class="card">
-          <div class="card-head"><div><h3>案件要素</h3><span class="role-line">按文书分别列出，点击出处定位原文；不同文书之间不比对</span></div>
+        <section v-if="activeResult.facts.length" class="card">
+          <div class="card-head"><div><h3>案件要素</h3><span class="role-line">当前文档的要素，点击取值定位原文；不同文书之间不比对</span></div>
             <Layers3 :size="15" class="muted-icon" /></div>
           <div class="fact-list">
-            <div v-for="f in merged.facts" :key="f.key" class="fact-row">
+            <div v-for="f in activeResult.facts" :key="f.key" class="fact-row">
               <span class="fact-label">{{ f.label }}</span>
               <div class="fact-groups">
                 <div v-for="g in factGroups(f)" :key="g.doc" class="fact-group" :class="{ conflict: g.conflict }">
                   <span class="fact-doc">{{ shortDoc(g.doc) }}</span>
-                  <button v-for="(v, vi) in g.values" :key="vi" class="fact-value" title="定位到原文"
-                    @click="locateWhere(whereInDoc(v, g.doc))">
+                  <button v-for="(v, vi) in g.values" :key="vi" class="fact-value" title="定位到原文，可逐个跳转"
+                    @click="locateWhere(v.where, '案件信息', `${f.label} · ${v.value}`, whereInDoc(v, g.doc))">
                     {{ v.value }}
                   </button>
                   <span v-if="g.conflict" class="fact-flag">该文书内不一致</span>
@@ -819,6 +873,34 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </section>
+        </div><!-- /.main-scroll -->
+
+        <!-- 右侧原文预览：可隐藏，点定位入口自动唤出 -->
+        <aside v-if="showPreview" class="preview-panel">
+          <div class="inspect-head">
+            <div class="inspect-title"><FileText :size="13" /><strong>原文预览</strong>
+              <span class="inspect-doc" :title="activeSource?.path">{{ shortDoc(activeSource?.name || '') }}</span></div>
+            <span class="preview-nav">
+              <button :disabled="previewPage <= 0" title="上一页" @click="previewPage--"><ChevronLeft :size="13" /></button>
+              <em>{{ previewPage + 1 }}/{{ previewTotalPages }}</em>
+              <button :disabled="previewPage + 1 >= previewTotalPages" title="下一页" @click="previewPage++"><ChevronRight :size="13" /></button>
+              <button class="pn-close" title="隐藏原文预览" @click="showPreview = false"><X :size="13" /></button>
+            </span>
+          </div>
+          <div v-if="jumpList.length" class="preview-locate">
+            <button :disabled="jumpIndex <= 0" title="上一个位置" @click="prevOccurrence"><ChevronLeft :size="12" /></button>
+            <span :title="jumpLabel">{{ jumpLabel || '定位' }} · {{ jumpIndex + 1 }}/{{ jumpList.length }}</span>
+            <button :disabled="jumpIndex >= jumpList.length - 1" title="下一个位置" @click="nextOccurrence"><ChevronRight :size="12" /></button>
+          </div>
+          <div ref="previewBody" class="preview-body">
+            <div v-for="line in previewLines" :key="line.no" class="preview-line"
+              :class="{ hit: isHighlighted(line.text), target: line.no === focusLine }">
+              <span class="line-no">{{ line.no }}</span><span class="line-text">{{ line.text }}</span>
+            </div>
+          </div>
+          <div class="preview-foot">蓝色高亮为定位段落，黄色高亮含当前人员姓名</div>
+        </aside>
+        </div><!-- /.workarea -->
       </template>
     </div>
   </main>
@@ -827,13 +909,13 @@ onBeforeUnmount(() => {
   <aside v-if="!props.toolsCollapsed" class="pane pane-people">
     <div class="pane-head">
       <div class="pane-title"><UserRoundSearch :size="14" /><strong>人员信息</strong><span class="cnt">{{ persons.length }}</span></div>
-      <span class="dedup-tag">{{ merged.deduped }} 条重复已合并</span>
+      <span class="dedup-tag">{{ activeResult.deduped }} 条重复已合并</span>
     </div>
     <div class="side-search"><Search :size="13" /><input v-model="query" placeholder="搜索姓名 / 身份 / 文档" /></div>
     <div class="people-scroll">
       <div class="person-list">
         <button v-for="p in persons" :key="p.id" class="person-item" :class="{ active: p.id === selectedPerson?.id }"
-          @click="selectedPersonId = p.id">
+          @click="selectPerson(p)">
           <span class="person-avatar">{{ p.name.slice(0, 1) }}</span>
           <span class="person-copy">
             <b>{{ p.name }}</b>
@@ -844,38 +926,7 @@ onBeforeUnmount(() => {
         </button>
         <div v-if="sources.length && !persons.length" class="side-empty">没有匹配的人员</div>
       </div>
-
-      <section v-if="selectedPerson" class="person-detail">
-        <div class="detail-head">
-          <div><h3>{{ selectedPerson.name }}</h3><span class="role-line">{{ selectedPerson.roles.join(' / ') }}</span></div>
-          <span class="occ-badge">文中出现 {{ selectedPerson.occurrences }} 处</span>
-        </div>
-        <button class="detail-edit" @click="jumpToPersonReplace(selectedPerson)"><Pencil :size="11" /> 字段改动请到中栏「批量替换」</button>
-        <div class="doc-block">
-          <span class="block-label">出现在文档</span>
-          <div class="doc-chips">
-            <span v-for="d in selectedPerson.documents" :key="d" class="doc-chip"><FileText :size="10" /> {{ shortDoc(d) }}</span>
-            <span v-if="!selectedPerson.documents.length" class="muted-text">未标注</span>
-          </div>
-        </div>
-        <div v-if="personConflicts.length" class="person-warn"><AlertTriangle :size="12" /> 当前人员有 {{ personConflicts.length }} 处不一致，请核对原文</div>
-        <div class="field-grid">
-          <div v-for="row in fieldRows(selectedPerson)" :key="row.key" class="field-cell" :class="{ conflict: row.conflict }">
-            <span class="field-label">{{ row.label }}</span>
-            <span class="field-value">{{ row.values.map((v) => v.value).join(' / ') }}</span>
-            <small v-if="row.conflict" class="field-flag">取值不一致</small>
-          </div>
-          <div v-if="!fieldRows(selectedPerson).length" class="field-empty">没有识别到更多字段</div>
-        </div>
-        <div class="where-block">
-          <div class="block-head"><span class="block-label">出现位置</span><em>{{ whereList(selectedPerson.where).length }} 处</em></div>
-          <div class="where-list">
-            <button v-for="w in whereList(selectedPerson.where)" :key="w" class="where-chip" title="定位到原文"
-              @click="locateWhere(w, selectedPerson.name)"><MapPin :size="11" /> {{ w }}</button>
-          </div>
-        </div>
-      </section>
-      <div v-else-if="sources.length" class="small-empty">选择一位人员查看字段详情</div>
+      <div v-if="sources.length && !selectedPerson" class="small-empty">选择一位人员，在中栏查看详情</div>
     </div>
   </aside>
 
@@ -905,10 +956,38 @@ onBeforeUnmount(() => {
 .tb-stats span { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; flex: none; }
 .tb-stats .warn { color: var(--amber); }
 .tb-stats .ok { color: var(--green); }
-/* 两栏拖宽后中栏变窄时允许横向滚动，避免替换表格被压扁 */
-.main-body { flex: 1; min-height: 0; overflow: auto; padding: 12px 16px 22px; }
+/* 中栏改为纵向：上排「原文预览 + 人员信息」固定高度，下方核对/替换独立滚动 */
+.main-body { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; padding: 0 12px; }
 /* 未添加文档时，空状态在中间栏水平垂直居中（上下留白对称，避免偏下） */
 .main-body.empty { display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 16px; }
+
+/* 功能区显示开关条 */
+/* 定位工具条：原文预览开关 + 多处出现的上一个/下一个 */
+.viewbar { flex: none; display: flex; align-items: center; gap: 6px; height: 34px; padding: 0 14px; background: var(--panel); border-bottom: 1px solid var(--border); overflow-x: auto; }
+.vb-chip { display: inline-flex; align-items: center; gap: 4px; flex: none; padding: 3px 8px; border: 1px solid var(--border); border-radius: 999px; background: #fff; color: var(--muted); font-size: 10px; white-space: nowrap; }
+.vb-chip.on { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+.vb-sep { flex: none; width: 1px; height: 16px; background: var(--border); }
+.vb-jump-label { flex: none; max-width: 160px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 10px; color: var(--text); }
+.vb-step { display: inline-flex; align-items: center; gap: 2px; flex: none; padding: 2px 6px; border: 1px solid var(--border); border-radius: 5px; background: #fff; color: var(--accent); font-size: 10px; white-space: nowrap; }
+.vb-step:disabled { opacity: .35; cursor: default; }
+.vb-pos { flex: none; font-style: normal; font-size: 10px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.vb-spacer { flex: 1; min-width: 8px; }
+.vb-hint { flex: none; font-size: 10px; color: var(--muted); white-space: nowrap; }
+
+/* 左右分区：核对替换（左，可滚动） | 原文预览（右，可隐藏） */
+.workarea { flex: 1; min-height: 0; display: flex; gap: 10px; padding-top: 10px; }
+.workarea.preview-hidden .main-scroll { padding-right: 0; }
+.main-scroll { flex: 1 1 auto; min-width: 0; min-height: 0; overflow-y: auto; padding-right: 2px; }
+.workarea .main-scroll > :first-child { margin-top: 0; }
+.preview-panel { flex: 0 0 42%; max-width: 520px; min-width: 240px; display: flex; flex-direction: column; background: #fff; border: 1px solid var(--border); border-radius: 9px; overflow: hidden; }
+.inspect-head { flex: none; height: 34px; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 10px; border-bottom: 1px solid var(--border); }
+.inspect-title { display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--accent); }
+.inspect-title strong { font-size: 12px; color: var(--text); font-weight: 600; white-space: nowrap; }
+.inspect-doc { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 10px; color: var(--muted); }
+.preview-locate { flex: none; display: flex; align-items: center; gap: 6px; padding: 5px 8px; background: var(--accent-soft); border-bottom: 1px solid var(--border); font-size: 10px; color: var(--accent); }
+.preview-locate span { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: center; }
+.preview-locate button { width: 20px; height: 20px; display: grid; place-items: center; border: 1px solid var(--border); border-radius: 5px; background: #fff; color: var(--accent); padding: 0; }
+.preview-locate button:disabled { opacity: .35; cursor: default; }
 
 .pane-head { flex: none; height: 42px; display: flex; align-items: center; justify-content: space-between; padding: 0 12px; border-bottom: 1px solid var(--border); }
 .pane-title { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--accent); }
@@ -918,8 +997,9 @@ onBeforeUnmount(() => {
 .icon-btn:hover { background: var(--accent-soft); color: var(--accent); }
 .side-empty { padding: 16px 10px; text-align: center; font-size: 11px; line-height: 1.7; color: var(--muted); }
 
-.source-list { flex: none; max-height: 172px; overflow-y: auto; padding: 8px; border-bottom: 1px solid var(--border); }
-.source-card { padding: 7px 8px; margin-bottom: 5px; border: 1px solid var(--border); border-radius: 8px; cursor: pointer; background: #fff; }
+/* 左栏文档列表占满剩余高度：卡片内展示案件要素 + 人员，尽可能看到文档内容 */
+.source-list { flex: 1; min-height: 0; overflow-y: auto; padding: 8px; border-bottom: 1px solid var(--border); }
+.source-card { padding: 7px 8px; margin-bottom: 6px; border: 1px solid var(--border); border-radius: 8px; cursor: pointer; background: #fff; }
 .source-card:hover { border-color: var(--accent); }
 .source-card.active { background: var(--accent-soft); border-color: var(--accent); }
 .source-top { display: flex; align-items: center; gap: 5px; color: var(--accent); }
@@ -928,11 +1008,21 @@ onBeforeUnmount(() => {
 .source-card:hover .source-del { opacity: 1; }
 .source-del:hover { color: var(--red); }
 .source-meta { margin-top: 3px; padding-left: 18px; font-size: 10px; color: var(--muted); }
+.sc-facts { margin-top: 6px; padding: 5px 6px; border-radius: 6px; background: var(--panel-alt); display: grid; gap: 3px; }
+.sc-fact { display: grid; grid-template-columns: 38px minmax(0, 1fr); gap: 5px; align-items: baseline; font-size: 10px; line-height: 1.35; }
+.sc-fact-k { color: var(--muted); white-space: nowrap; }
+.sc-fact-v { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; word-break: break-all; }
+.sc-people { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 4px; }
+.sc-person { display: inline-flex; align-items: center; padding: 2px 6px; border: 1px solid #cfe2ee; border-radius: 999px; background: #fff; color: var(--accent); font-size: 10px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.source-card.active .sc-person { background: #fff; }
+.sc-more { display: inline-flex; align-items: center; font-size: 10px; color: var(--muted); }
+.sc-none { margin-top: 6px; font-size: 10px; color: var(--muted); }
 
 .preview-head { flex: none; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px; padding: 8px 8px 5px; font-size: 11px; color: var(--muted); }
 .preview-nav { display: flex; align-items: center; gap: 3px; flex: none; }
 .preview-nav button { width: 20px; height: 20px; display: grid; place-items: center; border: 1px solid var(--border); border-radius: 5px; background: #fff; color: var(--muted); padding: 0; }
 .preview-nav button:disabled { opacity: .35; }
+.preview-nav button.pn-close { margin-left: 3px; }
 .preview-nav em { font-style: normal; font-size: 10px; }
 .preview-body { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 0 6px 8px; }
 .preview-line { display: flex; gap: 5px; padding: 3px 3px; border-radius: 4px; font-size: 10px; line-height: 1.5; color: var(--text); }
@@ -1013,29 +1103,6 @@ onBeforeUnmount(() => {
 .person-copy .doc-line { color: var(--accent); }
 .person-count { flex: none; font-size: 10px; color: var(--muted); }
 
-.person-detail { margin: 0 8px; padding: 9px; background: #fff; border: 1px solid var(--border); border-radius: 9px; }
-.detail-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
-.detail-head > div { min-width: 0; }
-.detail-head h3 { margin: 0 0 3px; font-size: 14px; font-weight: 600; }
-.detail-head .role-line { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.doc-block, .where-block { padding: 7px 0; border-top: 1px dashed var(--border); }
-.block-label { display: block; margin-bottom: 5px; font-size: 10px; color: var(--muted); }
-.doc-chips { display: flex; flex-wrap: wrap; gap: 5px; }
-.doc-chip { display: inline-flex; align-items: center; gap: 3px; padding: 3px 7px; border: 1px solid #cfe2ee; border-radius: 999px; background: var(--accent-soft); color: var(--accent); font-size: 10px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.muted-text { font-size: 10px; color: var(--muted); }
-.person-warn { display: flex; align-items: center; gap: 5px; margin: 6px 0; padding: 6px 8px; border-radius: 6px; background: #fff7ed; color: var(--amber); font-size: 10px; }
-.field-grid { display: grid; grid-template-columns: 1fr; gap: 6px; padding: 7px 0; }
-.field-cell { display: grid; grid-template-columns: 56px minmax(0, 1fr); align-items: start; gap: 6px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--panel-alt); }
-.field-cell.conflict { background: #fff7ed; border-color: #f5d9ae; }
-.field-label { font-size: 10px; color: var(--muted); }
-.field-value { font-size: 11px; word-break: break-all; }
-.field-flag { grid-column: 1 / -1; font-size: 10px; color: var(--red); }
-.field-empty { font-size: 11px; color: var(--muted); }
-.block-head { display: flex; align-items: center; justify-content: space-between; }
-.block-head em { font-style: normal; font-size: 10px; color: var(--accent); }
-.where-list { display: flex; flex-wrap: wrap; gap: 5px; }
-.where-chip { display: inline-flex; align-items: center; gap: 4px; padding: 3px 7px; border: 1px solid var(--border); border-radius: 999px; background: var(--panel-alt); color: var(--muted); }
-
 /* 冲突取值一键采用 */
 .adopt-btn { display: inline-flex; align-items: center; gap: 3px; margin-left: auto; padding: 2px 7px; border: 1px solid #cfe2ee; border-radius: 5px; background: #fff; color: var(--accent); font-size: 10px; cursor: pointer; }
 .adopt-btn:hover { background: var(--accent-soft); }
@@ -1075,10 +1142,10 @@ onBeforeUnmount(() => {
 .replace-summary b { color: var(--text); font-weight: 600; }
 .replace-hint { margin-left: 8px; color: var(--amber); }
 .replace-actions { display: flex; align-items: center; gap: 6px; }
-.detail-edit { width: 100%; display: inline-flex; align-items: center; justify-content: center; gap: 5px; margin: 0 0 7px; padding: 5px; border: 1px dashed #cfe2ee; border-radius: 6px; background: var(--accent-soft); color: var(--accent); font-size: 10px; cursor: pointer; }
-.detail-edit:hover { border-style: solid; }
 @media (max-width: 1180px) {
   .replace-header, .replace-row { grid-template-columns: 66px minmax(0, 1fr) minmax(90px, 140px) 30px 26px; gap: 5px; }
+  .preview-panel { flex-basis: 38%; min-width: 200px; }
+  .vb-hint { display: none; }
 }
 
 .busy-mask { position: absolute; inset: 0; display: grid; place-items: center; background: rgba(238, 241, 246, .6); z-index: 20; font-size: 12px; color: var(--accent); }

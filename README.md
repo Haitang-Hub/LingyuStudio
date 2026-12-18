@@ -4,7 +4,7 @@
 
 - **平台**：Windows 10 / 11（WebView2）
 - **技术栈**：Tauri 2（Rust + Vue 3.5 + TypeScript + Vite），pnpm workspace
-- **当前版本**：v0.2.0 · [版本记录](CHANGELOG.md)
+- **当前版本**：v0.2.2 · [版本记录](CHANGELOG.md)
 
 ---
 

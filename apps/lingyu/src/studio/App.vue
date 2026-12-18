@@ -12,13 +12,15 @@ import {
   Trash2, ImagePlus, ClipboardPaste, Star, ExternalLink,
 } from 'lucide-vue-next'
 import { invoke } from '@tauri-apps/api/core'
+import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getVersion } from '@tauri-apps/api/app'
 import { check } from '@tauri-apps/plugin-updater'
 import { pdfjs } from '@lingyu/engine'
-import { readBytes, docxToPdf, buildFieldMasked, maskText, restoreText } from '@lingyu/mask-core'
-import type { DocHeadingHint, DocTextItem, NormalizedRect, DocIR } from '@lingyu/shared'
+import { readBytes, writeTemp, writeBytes, removeFile, docxToPdf, buildFieldMasked, maskText, restoreText } from '@lingyu/mask-core'
+import type { DocHeadingHint, DocTextItem, NormalizedRect, DocIR, DocReadingUnit } from '@lingyu/shared'
 import { openDocument } from './api'
 import { studio } from './stores/studio'
+import { collectDropped, foldersNotice, listNames, extOfName } from './dropFiles'
 import type { Block } from './stores/studio'
 import PdfToolView from './PdfToolView.vue'
 import OcrScanView from './OcrScanView.vue'
@@ -102,7 +104,51 @@ const RELEASE_NOTES_V020 = [
   '',
   `完整记录：${REPO_URL}/releases/tag/v0.2.0`,
 ].join('\n')
+const RELEASE_NOTES_V021 = [
+  '灵屿工作室 v0.2.1 —— 信息提取页重排为「左文档 / 右人员 / 中栏核对替换」，案管导入表模板与法人申请人抽取更新。',
+  '',
+  '【提取页重排】',
+  '· 左栏只保留文档列表、右栏只保留人员列表，人员列表只显示当前所选文档识别出的人员，切换文档自动选中第一位',
+  '· 中栏改为左右分区：左侧核对 / 批量替换工作区独立滚动，右侧原文预览可随时隐藏 / 唤出',
+  '· 点人员、冲突出处、案件要素取值等定位入口自动唤出预览并高亮段落；同一内容出现多次时可「上一个 / 下一个」逐个跳转',
+  '',
+  '【案管表与抽取】',
+  '· 案管导入表模板替换为最新版「调解组织案管批量导入表.xlsx」，表头、列宽与数据验证范围逐项一致',
+  '· 申请人为法人 / 非法人组织时，「申请人」取单位名称、「申请人身份证号」取统一社会信用代码，不再被经营者 / 法定代表人顶替',
+  '· 修复换行合并后单位名称、地址与下一个字段标签粘连的问题；表单类 docx 阅读视图按表格行列还原',
+  '',
+  `完整记录：${REPO_URL}/releases/tag/v0.2.1`,
+].join('\n')
+const RELEASE_NOTES_V022 = [
+  '灵屿工作室 v0.2.2 —— 信息提取页整页跟随所选文档，Word 屏蔽后阅读视图即时刷新，AI Agent 支持拖入文档。',
+  '',
+  '【提取页】',
+  '· 整页跟随左栏所选文档：前后不匹配、案件要素、批量替换与人员列表都只显示当前文档，替换统计同步为当前文档口径',
+  '· 「批量替换并另存」只处理当前文档；左栏卡片直接展示该文档的案件要素与人员摘要；顶栏「导出 CSV」仍导出全部文档',
+  '· AI 字段抽取新增自然人 / 法人主体类型，法人按单位名称与统一社会信用代码填写，不再被经营者 / 法定代表人顶替',
+  '',
+  '【修复】',
+  '· Word 屏蔽 / 还原 / 替换后阅读视图即时刷新，段落与表格单元格同步更新，无需重开文档',
+  '· OCR 修正阜阳地名「颍泉 / 颍东 / 颍州 / 颍上」被误识别为「颖X」的问题',
+  '· 修复开发模式窗口白屏（Vite 监听地址不匹配）',
+  '',
+  `完整记录：${REPO_URL}/releases/tag/v0.2.2`,
+].join('\n')
 const FALLBACK_RELEASES: ReleaseItem[] = [
+  {
+    tag_name: 'v0.2.2',
+    name: '灵屿工作室 v0.2.2',
+    body: RELEASE_NOTES_V022,
+    published_at: '2026-12-18T14:00:00Z',
+    html_url: 'https://github.com/Haitang-Hub/LingyuStudio/releases/tag/v0.2.2',
+  },
+  {
+    tag_name: 'v0.2.1',
+    name: '灵屿工作室 v0.2.1',
+    body: RELEASE_NOTES_V021,
+    published_at: '2026-12-17T14:00:00Z',
+    html_url: 'https://github.com/Haitang-Hub/LingyuStudio/releases/tag/v0.2.1',
+  },
   {
     tag_name: 'v0.2.0',
     name: '灵屿工作室 v0.2.0',
@@ -135,7 +181,7 @@ async function loadAppVersion() {
   try {
     appVersion.value = await getVersion()
   } catch {
-    appVersion.value = '0.2.0'
+    appVersion.value = '0.2.2'
   }
 }
 
@@ -1160,6 +1206,8 @@ interface ReadStructurePara {
   /** 该段是否为某页的第一个段落（页内锚点，供页码联动/跳转） */
   startsPage: boolean
   items: ReadSegSource[]
+  /** 表格行：按原顺序列出单元格文本，阅读视图据此渲染成表格 */
+  cells?: string[]
 }
 type ReadStructure = ReadStructurePara[]
 
@@ -1301,8 +1349,91 @@ function groupPageParas(pg: PageView, pageIndex: number): ReadStructurePara[] {
   return paras
 }
 
-/** 结构层（每页）：只依赖文档内容（几何归并），搜索词变化不重算 */
+/**
+ * OOXML 阅读单元 → 阅读段落。表格按行拆成一条段落并保留 cells，
+ * 字段名与填写值不再被拉平成一长串；页文本偏移用于复用现有搜索/隐私高亮。
+ */
+function unitsToParas(units: DocReadingUnit[], pageList: PageView[]): ReadStructurePara[][] {
+  const grouped: ReadStructurePara[][] = pageList.map(() => [])
+  if (!units.length) return grouped
+  if (!pageList.length) {
+    const synthetic: PageView = { id: 'vp0', kind: 'text', blocks: [], text: '' }
+    return [unitsToParas(units, [synthetic])[0] ?? []]
+  }
+  let cursor = 0
+  const lastPage = pageList.length - 1
+
+  // 用单元开头的一小段文字定位它在哪一页；按文档顺序单调前进，避免跨页重复文本回跳
+  const locate = (text: string): number => {
+    const key = text.replace(/\s+/g, '').slice(0, 12)
+    if (!key) return Math.min(cursor, lastPage)
+    for (let step = 0; step < pageList.length; step++) {
+      const p = (cursor + step) % pageList.length
+      if ((pageList[p]?.text ?? '').replace(/\s+/g, '').includes(key)) {
+        cursor = p
+        return p
+      }
+    }
+    return Math.min(cursor, lastPage)
+  }
+
+  // 把单元里的文字映射到页文本偏移：优先原文精确匹配，退而按去空白后的位置折算
+  const offsetOf = (page: number, text: string, from: number): number => {
+    const pageText = pageList[page]?.text ?? ''
+    const at = pageText.indexOf(text, from)
+    if (at >= 0) return at
+    const key = text.replace(/\s+/g, '')
+    if (!key) return from
+    const compact = pageText.replace(/\s+/g, '')
+    const ci = compact.indexOf(key)
+    if (ci < 0) return from
+    let seen = 0
+    for (let i = 0; i < pageText.length; i++) {
+      if (/\s/.test(pageText[i] ?? '')) continue
+      if (seen === ci) return i
+      seen++
+    }
+    return from
+  }
+
+  for (const unit of units) {
+    const page = locate(unit.text)
+    if (unit.kind === 'table' && unit.cells?.length) {
+      let from = 0
+      const items: ReadSegSource[] = []
+      for (const cell of unit.cells) {
+        const start = offsetOf(page, cell, from)
+        const end = start + cell.length
+        items.push({ text: cell, start, end, page })
+        from = end
+      }
+      grouped[page]!.push({
+        heading: false, center: false, indent: false,
+        firstPage: page, startsPage: false, items, cells: unit.cells,
+      })
+    } else if (unit.text) {
+      const start = offsetOf(page, unit.text, 0)
+      const hint = headingHint(unit.text)
+      grouped[page]!.push({
+        heading: Boolean(hint) || matchOutline(page, unit.text),
+        center: hint?.center ?? false,
+        indent: false,
+        firstPage: page, startsPage: false,
+        items: [{ text: unit.text, start, end: start + unit.text.length, page }],
+      })
+    }
+  }
+  return grouped
+}
+
+/** 结构层（每页）：只依赖文档内容（几何归并或 OOXML 结构单元），搜索词变化不重算 */
 const readParasPerPage = computed<ReadStructurePara[][]>(() => {
+  const units = doc.value?.readingUnits
+  if (units?.length) {
+    const grouped = unitsToParas(units, pages.value)
+    grouped.forEach((list) => list.forEach((para, i) => { para.startsPage = i === 0 }))
+    return grouped
+  }
   return pages.value.map((pg, pageIndex) => {
     const paras = pg.textItems?.length && pg.width && pg.height
       ? groupPageParas(pg, pageIndex)
@@ -1355,6 +1486,53 @@ interface ReadParaView {
   firstPage: number
   startsPage: boolean
   segments: ReadSegment[]
+  /** 表格行：逐单元格的展示片段；segments 为同一批片段的顺序拼接 */
+  cells?: ReadSegment[][]
+}
+
+/** 把搜索/隐私命中区间切进若干文本片段（表格单元格逐格调用） */
+function segmentsForItems(
+  items: ReadSegSource[],
+  rangesByPage: Map<number, Array<{ key: string; start: number; end: number }>>,
+  keySet: Set<string>,
+): ReadSegment[] {
+  const segments: ReadSegment[] = []
+  for (const item of items) {
+    const lineKey = item.lineKey && keySet.has(item.lineKey) ? item.lineKey : null
+    const ranges = rangesByPage.get(item.page) ?? []
+    if (!ranges.length) {
+      segments.push({ text: item.text, hitKey: lineKey })
+      continue
+    }
+    let pos = item.start
+    for (const h of ranges) {
+      if (h.end <= pos) continue
+      if (h.start >= item.end) break
+      const s = Math.max(pos, h.start)
+      const e = Math.min(item.end, h.end)
+      if (s > pos) segments.push({ text: item.text.slice(pos - item.start, s - item.start), hitKey: lineKey })
+      segments.push({ text: item.text.slice(s - item.start, e - item.start), hitKey: h.key })
+      pos = e
+    }
+    if (pos < item.end) segments.push({ text: item.text.slice(pos - item.start, item.end - item.start), hitKey: lineKey })
+  }
+  // 相邻同 key（含 null）合并，减少 span 数量
+  const merged: ReadSegment[] = []
+  for (const seg of segments) {
+    const last = merged[merged.length - 1]
+    if (last && last.hitKey === seg.hitKey) last.text += seg.text
+    else merged.push({ ...seg })
+  }
+  return merged
+}
+
+/** 阅读片段的高亮样式：搜索命中与隐私粉底互斥，当前命中单独强调 */
+function readSegClass(key: string | null): Record<string, boolean> {
+  return {
+    'read-pii': isPiiKey(key),
+    'read-hit': Boolean(key) && !isPiiKey(key) && key !== currentHitKey.value,
+    'search-current': Boolean(key) && !isPiiKey(key) && key === currentHitKey.value,
+  }
 }
 
 const readView = computed<ReadParaView[]>(() => {
@@ -1381,37 +1559,16 @@ const readView = computed<ReadParaView[]>(() => {
   }
   for (const list of rangesByPage.values()) list.sort((a, b) => a.start - b.start)
   return readStructure.value.map((para) => {
-    const segments: ReadSegment[] = []
-    for (const item of para.items) {
-      const lineKey = item.lineKey && keySet.has(item.lineKey) ? item.lineKey : null
-      const ranges = rangesByPage.get(item.page) ?? []
-      if (!ranges.length) {
-        segments.push({ text: item.text, hitKey: lineKey })
-        continue
-      }
-      let pos = item.start
-      for (const h of ranges) {
-        if (h.end <= pos) continue
-        if (h.start >= item.end) break
-        const s = Math.max(pos, h.start)
-        const e = Math.min(item.end, h.end)
-        if (s > pos) segments.push({ text: item.text.slice(pos - item.start, s - item.start), hitKey: lineKey })
-        segments.push({ text: item.text.slice(s - item.start, e - item.start), hitKey: h.key })
-        pos = e
-      }
-      if (pos < item.end) segments.push({ text: item.text.slice(pos - item.start, item.end - item.start), hitKey: lineKey })
-    }
-    // 相邻同 key（含 null）合并，减少 span 数量
-    const merged: ReadSegment[] = []
-    for (const seg of segments) {
-      const last = merged[merged.length - 1]
-      if (last && last.hitKey === seg.hitKey) last.text += seg.text
-      else merged.push({ ...seg })
-    }
-    return {
+    const base = {
       heading: para.heading, center: para.center, indent: para.indent,
-      firstPage: para.firstPage, startsPage: para.startsPage, segments: merged,
+      firstPage: para.firstPage, startsPage: para.startsPage,
     }
+    if (para.cells?.length) {
+      let i = 0
+      const cells = para.cells.map(() => segmentsForItems([para.items[i++]!], rangesByPage, keySet))
+      return { ...base, segments: cells.flat(), cells }
+    }
+    return { ...base, segments: segmentsForItems(para.items, rangesByPage, keySet) }
   })
 })
 
@@ -1728,6 +1885,162 @@ async function importFiles() {
   const paths = await studio.pickFiles()
   if (!paths.length) return
   if (await studio.openFile(paths)) currentPage.value = 0
+}
+
+/* ---------------- 浏览页拖入文档：与工具页一致，整窗内容区都能放 ----------------
+ * 主窗口关闭了 Tauri 原生拖放（dragDropEnabled=false），实际走 HTML5 拖放：
+ * 拖入的 File 通常没有磁盘路径，先落到系统临时目录再交给单文档会话打开。
+ * 监听挂一次并按当前视图过滤，避免与 KeepAlive 里的工具页重复消费同一次 drop。 */
+const VIEWER_DROP_EXTS = ['docx', 'doc', 'dot', 'pdf']
+const VIEWER_DROP_HINT = '支持 Word（.docx / .doc / .dot）与 PDF，一次打开一份'
+const viewerDragging = ref(false)
+const viewerNotice = ref<{ text: string; kind: 'ok' | 'error' } | null>(null)
+let viewerDragDepth = 0
+let viewerNoticeTimer: number | undefined
+let viewerDropToken = 0
+let unlistenViewerDrop: (() => void) | null = null
+
+function showViewerNotice(text: string, kind: 'ok' | 'error' = 'ok'): void {
+  viewerNotice.value = { text, kind }
+  if (viewerNoticeTimer) window.clearTimeout(viewerNoticeTimer)
+  viewerNoticeTimer = window.setTimeout(() => { viewerNotice.value = null }, 5000)
+}
+
+function viewerHasFiles(e: DragEvent): boolean {
+  return Array.from(e.dataTransfer?.types ?? []).includes('Files')
+}
+
+/** 只有浏览页处于空状态（未打开文档）时才接受拖入；已打开文档时一律忽略，避免覆盖当前文档 */
+function viewerCanDrop(): boolean {
+  return s.view === 'viewer' && !doc.value
+}
+
+/** 已打开文档时截断拖放事件，防止 KeepAlive 中的其他工具页把文档加进自己的列表 */
+function onRootDragOver(e: DragEvent): void {
+  e.preventDefault()
+  if (s.view === 'viewer' && doc.value) e.stopPropagation()
+}
+
+function onRootDrop(e: DragEvent): void {
+  e.preventDefault()
+  if (s.view === 'viewer' && doc.value) {
+    e.stopPropagation()
+    viewerDragDepth = 0
+    viewerDragging.value = false
+  }
+}
+
+function onViewerDragEnter(e: DragEvent): void {
+  if (!viewerCanDrop()) {
+    viewerDragDepth = 0
+    viewerDragging.value = false
+    return
+  }
+  if (!viewerHasFiles(e)) return
+  viewerDragDepth++
+  viewerDragging.value = true
+}
+
+function onViewerDragOver(e: DragEvent): void {
+  if (s.view !== 'viewer') return
+  e.preventDefault() // 浏览页始终阻止浏览器默认行为，避免文件被浏览器直接打开
+  if (!viewerCanDrop() || !viewerHasFiles(e)) return
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
+  if (!viewerDragging.value) viewerDragging.value = true
+}
+
+function onViewerDragLeave(e: DragEvent): void {
+  if (!viewerHasFiles(e) && !viewerDragging.value) return
+  viewerDragDepth = Math.max(0, viewerDragDepth - 1)
+  if (!viewerDragDepth) viewerDragging.value = false
+}
+
+function onViewerDrop(e: DragEvent): void {
+  const canDrop = viewerCanDrop()
+  viewerDragDepth = 0
+  viewerDragging.value = false
+  if (s.view !== 'viewer') return
+  e.preventDefault()
+  if (!canDrop) return // 已打开文档：忽略本次拖入，不替换当前文档
+  const { files, folders } = collectDropped(e.dataTransfer)
+  if (folders.length) showViewerNotice(foldersNotice(folders), 'error')
+  if (files.length) void openDroppedDocs(files)
+  else if (!folders.length) showViewerNotice('没有拖入文件，请把 Word / PDF 文档拖到窗口内容区', 'error')
+}
+
+/** 落盘时保留原文件名：标题、下载默认名与会话指针都沿用用户看到的那个名字 */
+function safeDropName(name: string): string {
+  return name.replace(/[\\/:*?"<>|\u0000-\u001F]/g, '_').trim().slice(0, 80) || 'document'
+}
+
+async function openDroppedDocs(files: File[]): Promise<void> {
+  if (s.busy) return
+  const usable: File[] = []
+  const bad: string[] = []
+  const empty: string[] = []
+  for (const f of files) {
+    if (!VIEWER_DROP_EXTS.includes(extOfName(f.name))) { bad.push(f.name); continue }
+    if (!f.size) { empty.push(f.name); continue }
+    usable.push(f)
+  }
+  if (bad.length) showViewerNotice(`不支持的文件：${listNames(bad)}（${VIEWER_DROP_HINT}）`, 'error')
+  else if (empty.length) showViewerNotice(`文件是空的，无法打开：${listNames(empty)}`, 'error')
+  if (!usable.length) return
+
+  const first = usable[0]
+  try {
+    let path = (first as File & { path?: string }).path
+    if (!path) {
+      const bytes = new Uint8Array(await first.arrayBuffer())
+      const tmp = await writeTemp(bytes, extOfName(first.name))
+      const sep = Math.max(tmp.lastIndexOf('\\'), tmp.lastIndexOf('/'))
+      const named = `${tmp.slice(0, sep + 1)}drop_${Date.now()}_${safeDropName(first.name)}`
+      await writeBytes(named, bytes)
+      await removeFile(tmp).catch(() => {}) // 只删刚生成的临时中转文件，不动落盘后的正式副本
+      path = named
+    }
+    const opened = await studio.openFile([path])
+    if (opened) {
+      currentPage.value = 0
+      const extra = usable.length > 1 ? `；另有 ${usable.length - 1} 份未打开（浏览页一次只看一份）` : ''
+      showViewerNotice(`已打开 ${first.name}${extra}`)
+    }
+  } catch (error) {
+    showViewerNotice(`打开失败：${first.name}（${error instanceof Error ? error.message : String(error)}）`, 'error')
+  }
+}
+
+function attachViewerDrop(): void {
+  window.addEventListener('dragenter', onViewerDragEnter)
+  window.addEventListener('dragover', onViewerDragOver)
+  window.addEventListener('dragleave', onViewerDragLeave)
+  window.addEventListener('drop', onViewerDrop)
+  // 原生拖放当前配置关闭，这里仅作兜底：配置打开后也能像工具页一样接住路径
+  try {
+    const token = ++viewerDropToken
+    void getCurrentWebview().onDragDropEvent((event) => {
+      if (!viewerCanDrop()) return
+      const payload = event.payload
+      if (payload.type === 'enter') viewerDragging.value = true
+      else if (payload.type === 'leave') viewerDragging.value = false
+      else if (payload.type === 'drop') {
+        viewerDragging.value = false
+        const paths = (payload as { paths?: string[] }).paths ?? []
+        if (paths.length) void studio.openFile([paths[0]]).then((ok) => { if (ok) currentPage.value = 0 })
+      }
+    }).then((unlisten) => {
+      if (token !== viewerDropToken || unlistenViewerDrop) unlisten()
+      else unlistenViewerDrop = unlisten
+    }).catch(() => { /* 非 Tauri 环境由 HTML5 拖放兜底 */ })
+  } catch { /* 浏览器预览由 HTML5 拖放兜底 */ }
+}
+
+function detachViewerDrop(): void {
+  viewerDropToken++
+  unlistenViewerDrop?.()
+  unlistenViewerDrop = null
+  viewerDragDepth = 0
+  viewerDragging.value = false
 }
 
 /** 刷新 / 左栏重试 / 横幅重新加载共用：有修改时重载工作副本，否则重载原文件；成功后回到第一页 */
@@ -2274,10 +2587,13 @@ function toggleDownload() {
 onMounted(() => {
   window.addEventListener('keydown', onViewerKeydown)
   window.addEventListener('pointerdown', onGlobalPointerDown)
+  attachViewerDrop()
 })
 onUnmounted(() => {
   window.clearTimeout(updateCheckTimer)
   window.clearTimeout(standaloneTimer)
+  window.clearTimeout(viewerNoticeTimer)
+  detachViewerDrop()
   window.removeEventListener('keydown', onViewerKeydown)
   window.removeEventListener('pointerdown', onGlobalPointerDown)
   window.clearTimeout(zoomTimer)
@@ -2313,7 +2629,16 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="workbench" @dragover.prevent @drop.prevent>
+  <div class="workbench" @dragover="onRootDragOver" @drop="onRootDrop">
+    <!-- 浏览页拖入遮罩：仅在没有打开文档时把 Word / PDF 拖到窗口任意内容区 -->
+    <div v-if="viewerCanDrop() && viewerDragging" class="viewer-drop">
+      <div class="viewer-drop-glyph"><FilePlus2 :size="30" :stroke-width="1.5" /></div>
+      <strong>松开打开文档</strong>
+      <span>{{ VIEWER_DROP_HINT }}</span>
+    </div>
+    <div v-if="s.view === 'viewer' && viewerNotice" class="viewer-drop-notice" :class="viewerNotice.kind">
+      {{ viewerNotice.text }}
+    </div>
     <header class="titlebar">
       <div class="app-brand">
         <span class="app-logo"><FileStack :size="18" :stroke-width="2.2" /></span>
@@ -2492,7 +2817,7 @@ onMounted(() => {
                 <button class="warn-retry" :disabled="s.busy" @click="reloadDoc"><RefreshCw :size="13" /> 重试</button>
               </div>
             </template>
-            <template v-else>先打开一份文档</template>
+            <template v-else>先打开或拖入一份文档</template>
           </div>
         </div>
 
@@ -2621,14 +2946,28 @@ onMounted(() => {
           <!-- 阅读模式：跨页拼接的连续段落文档（页锚点挂在段落上供页码联动/跳转） -->
           <div v-else-if="doc" ref="readerScroll" class="reader-scroll read-scroll" @scroll="onReaderScroll">
             <div class="read-article" :style="{ fontSize: `${(16 * readerZoom).toFixed(1)}px` }">
-              <p v-for="(para, pi) in readView" :key="pi" class="read-para"
-                :data-para="pi"
-                :data-page="para.startsPage ? para.firstPage : undefined"
-                :class="{ 'read-heading': para.heading, 'read-center': para.center, 'read-indent': para.indent, 'jump-flash': flashPara === pi }"
-                :style="flashPara === pi ? { '--flash-top': `${flashTop}px`, '--flash-height': `${flashHeight}px` } : undefined">
-                <span v-for="(seg, si) in para.segments" :key="si" class="read-seg"
-                  :class="{ 'read-pii': isPiiKey(seg.hitKey), 'read-hit': !!seg.hitKey && !isPiiKey(seg.hitKey) && seg.hitKey !== currentHitKey, 'search-current': !!seg.hitKey && !isPiiKey(seg.hitKey) && seg.hitKey === currentHitKey }">{{ seg.text }}</span>
-              </p>
+              <template v-for="(para, pi) in readView" :key="pi">
+                <!-- 表格行：按原单元格边界并排显示，字段名与填写值保持对应 -->
+                <div v-if="para.cells?.length" class="read-para read-table-row"
+                  :data-para="pi"
+                  :data-page="para.startsPage ? para.firstPage : undefined"
+                  :class="{ 'jump-flash': flashPara === pi }"
+                  :style="[
+                    { gridTemplateColumns: `repeat(${para.cells.length}, minmax(0, 1fr))` },
+                    flashPara === pi ? { '--flash-top': `${flashTop}px`, '--flash-height': `${flashHeight}px` } : undefined,
+                  ]">
+                  <span v-for="(cell, ci) in para.cells" :key="ci" class="read-cell">
+                    <span v-for="(seg, si) in cell" :key="si" class="read-seg" :class="readSegClass(seg.hitKey)">{{ seg.text }}</span>
+                  </span>
+                </div>
+                <p v-else class="read-para"
+                  :data-para="pi"
+                  :data-page="para.startsPage ? para.firstPage : undefined"
+                  :class="{ 'read-heading': para.heading, 'read-center': para.center, 'read-indent': para.indent, 'jump-flash': flashPara === pi }"
+                  :style="flashPara === pi ? { '--flash-top': `${flashTop}px`, '--flash-height': `${flashHeight}px` } : undefined">
+                  <span v-for="(seg, si) in para.segments" :key="si" class="read-seg" :class="readSegClass(seg.hitKey)">{{ seg.text }}</span>
+                </p>
+              </template>
               <div v-if="!readView.length" class="reader-empty">这一页还没有内容</div>
             </div>
           </div>
@@ -2636,6 +2975,7 @@ onMounted(() => {
             <div class="empty-glyph"><FileText :size="34" /></div>
             <h2>打开一份文档</h2>
             <p>Word、PDF 连续浏览，支持搜索、缩放、敏感信息屏蔽与下载</p>
+            <p class="empty-drop-hint">也可把 Word / PDF 文档直接拖到窗口打开</p>
             <p v-if="s.session && (s.sourceMissing || s.loadError)" class="stage-warn">{{ s.loadError || '源文件不存在或已被移动' }}</p>
             <div class="empty-actions">
               <button class="primary" :disabled="s.busy" @click="importFiles"><FilePlus2 :size="15" /> 打开文档</button>

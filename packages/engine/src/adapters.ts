@@ -4,7 +4,7 @@
  * 页面渲染由阅读器用 pdfjs 实时完成，这里只产出文本层与几何信息。
  */
 import { unzipSync } from 'fflate'
-import type { DocBlock, DocHeadingHint, DocOutlineItem, DocPage, DocTextItem, PageKind } from '@lingyu/shared'
+import type { DocBlock, DocHeadingHint, DocOutlineItem, DocPage, DocReadingUnit, DocTextItem, PageKind } from '@lingyu/shared'
 import { inferOutline } from './outline'
 import pdfjs from './pdfjs'
 import { invoke } from '@tauri-apps/api/core'
@@ -16,6 +16,8 @@ export interface ParsedDocument {
   outline?: DocOutlineItem[]
   /** Word 原文标题提示（居中 / 大字号段落），供目录与阅读排版使用 */
   headingHints?: DocHeadingHint[]
+  /** Word 结构化阅读单元：表格按行保留单元格，供阅读视图还原表单版式 */
+  readingUnits?: DocReadingUnit[]
 }
 
 const ENTITIES: Record<string, string> = {
@@ -38,6 +40,74 @@ function makePage(
   extra: Partial<DocPage> = {},
 ): DocPage {
   return { id, kind, text, sourceIndex: index, ...extra }
+}
+
+/** 从一段 w:tbl XML 中按 w:tr / w:tc 提取单元格文本 */
+function tableRowsOf(fragment: string): string[][] {
+  const rows: string[][] = []
+  for (const tr of fragment.matchAll(/<w:tr(?:\s[^>]*)?>([\s\S]*?)<\/w:tr>/g)) {
+    const cells: string[] = []
+    for (const tc of (tr[1] ?? '').matchAll(/<w:tc(?:\s[^>]*)?>([\s\S]*?)<\/w:tc>/g)) {
+      const text = [...(tc[1] ?? '').matchAll(/<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>/g)]
+        .map((t) => decodeXml(t[1] ?? '')).join('')
+        .replace(/\s+/g, ' ').trim()
+      cells.push(text)
+    }
+    if (cells.length) rows.push(cells)
+  }
+  return rows
+}
+
+/** 找到与 start 处 <w:tbl> 配对的闭合标签末尾（支持嵌套表格） */
+function tableEndAt(src: string, start: number): number {
+  const re = /<(\/?)w:tbl(?:\s[^>]*)?>/g
+  re.lastIndex = start
+  let depth = 0
+  let m: RegExpExecArray | null
+  while ((m = re.exec(src)) !== null) {
+    if (m[1]) {
+      depth -= 1
+      if (depth === 0) return re.lastIndex
+    } else {
+      depth += 1
+    }
+  }
+  return -1
+}
+
+/**
+ * 按 OOXML 原始顺序提取阅读单元：段落 + 表格行（保留单元格边界）。
+ *
+ * 原 parseDocx 用正则把所有 <w:p> 拍平成段落，表格里的字段名和填写值被拉成一长串；
+ * 阅读视图据此无法还原表单。这里在 body 层区分 <w:p> 与 <w:tbl>，
+ * 表格按行输出 cells，供阅读视图渲染成真正的表格。
+ */
+export function parseDocxReadingUnits(xml: string): DocReadingUnit[] {
+  const units: DocReadingUnit[] = []
+  const tagRe = /<(\/?)w:(p|tbl)(?:\s[^>]*)?>/g
+  let m: RegExpExecArray | null
+  let skipUntil = 0
+  while ((m = tagRe.exec(xml)) !== null) {
+    if (m.index < skipUntil || m[1]) continue
+    if (m[2] === 'tbl') {
+      const end = tableEndAt(xml, m.index)
+      if (end < 0) break
+      skipUntil = end
+      tagRe.lastIndex = end
+      for (const cells of tableRowsOf(xml.slice(m.index, end))) {
+        units.push({ kind: 'table', text: cells.join(' '), cells })
+      }
+    } else {
+      const close = xml.indexOf('</w:p>', tagRe.lastIndex)
+      if (close < 0) break
+      const text = [...xml.slice(tagRe.lastIndex, close).matchAll(/<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>/g)]
+        .map((t) => decodeXml(t[1] ?? '')).join('')
+        .replace(/\s+/g, ' ').trim()
+      tagRe.lastIndex = close + '</w:p>'.length
+      if (text) units.push({ kind: 'paragraph', text })
+    }
+  }
+  return units
 }
 
 /* ---------------- Word (.docx) ---------------- */
@@ -164,7 +234,7 @@ export function parseDocx(buffer: Uint8Array, makeId: (i: number) => string): Pa
   }
   if (!pages.length) pages.push(makePage('pg0', 'word', '', 0, { width: 794, height: 1123 }))
   const outline = hints.length ? outlineFromHints(hints, pages) : inferOutline(pages)
-  return { blocks, pages, outline, headingHints: hints }
+  return { blocks, pages, outline, headingHints: hints, readingUnits: parseDocxReadingUnits(xml) }
 }
 
 function isRenderableDocx(buffer: Uint8Array): boolean {
@@ -212,6 +282,8 @@ export async function parseDocxWithPreview(
     pages,
     outline: outline.length ? outline : parsed.outline,
     headingHints: hints,
+    // PDF 管线只给几何片段，表单结构取 OOXML 原文（屏蔽/还原不会改表格结构）
+    readingUnits: xmlEntry ? parseDocxReadingUnits(new TextDecoder('utf-8').decode(xmlEntry)) : undefined,
   }
 }
 

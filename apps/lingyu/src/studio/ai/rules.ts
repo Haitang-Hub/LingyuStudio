@@ -76,6 +76,18 @@ function normDate(s: string): string {
   return String(s || '').replace(/\s+/g, '')
 }
 
+/**
+ * 当事人块里可能紧跟字段值的下一个标签。
+ * compact 后换行被去掉，值后面会直接粘上下一个标签（如「…经营部住所地：…」），
+ * 只靠逗号/句号截不断，需要按标签再截一次。
+ */
+const PARTY_VALUE_STOP = /(?:住所地|户籍所在地|经常居住地|经营场所|注册地址|统一社会信用代码|社会信用代码|信用代码|营业执照|联系电话|手机号码|法定代表人|负责人|经营者|公民身份号码|身份证号码|证件号码|证件类型|住址|住所)/
+function cutAtFieldLabel(s: string): string {
+  const t = String(s || '').trim()
+  const m = PARTY_VALUE_STOP.exec(t)
+  return (m && m.index > 0 ? t.slice(0, m.index) : t).trim()
+}
+
 /** 去掉号码后面附带的括号内容（如营业执照统一社会信用代码后的「（1-1）」） */
 function stripParenSuffix(s: string): string {
   return String(s || '').replace(/[（(][^（）()]*[）)]/g, '').trim()
@@ -100,7 +112,7 @@ function firstMobile(s: string): string {
 function detectSubjectType(block: string): string {
   const raw = String(block || '')
   const b = raw.replace(/\s+/g, '')
-  if (/(?:原告|申请人|被告|被申请人)[^，,。；;：:]{0,8}[（(](?:法人|非法人组织|公司|企业|单位)[）)]/.test(b)) return '法人'
+  if (/(?:原告|申请人|被告|被申请人)[^，,。；;：:]{0,8}[（(](?:法人|非法人组织|公司|企业|单位|个体工商户|个体户|个人独资企业)[）)]/.test(b)) return '法人'
   if (/(?:原告|申请人|被告|被申请人)[^，,。；;：:]{0,8}[（(]自然人[）)]/.test(b)) return '自然人'
   // 法人专属字段优先于「姓名」：法定代表人姓名被拆行后不能把法人误判成自然人
   if (/(?:^|[^位])名称\s*[:：]/.test(raw)) return '法人'
@@ -149,11 +161,18 @@ function districtOf(address: string): string {
  * 姓名紧跟标签后，性别/民族/生日用中文逗号分隔，其余字段各有标签。
  */
 async function fillNarrativeParty(block: string, p: Party): Promise<Party> {
-  // 姓名/名称：标签后到第一个逗号前的中文（法人名称允许字母/数字/括号）；标签与冒号之间允许「（出卖人）」这类身份说明
-  p.name = await tok(
-    grab(block, /(?:申请人|被申请人|原告|被告)[一二三四五六七八九十\d]*(?:（[^）]*）)?\s*[:：][ \t]*([\u4e00-\u9fa5·A-Za-z0-9（）()]{2,40})/),
-    '姓名', 'name')
   p.subjectType = detectSubjectType(block)
+  const org = p.subjectType === '法人' || p.subjectType === '非法人组织'
+  // 姓名/名称：标签后到第一个标点或下一个字段标签前；法人名称允许字母/数字/括号，
+  // 标签与冒号之间允许「（出卖人）」这类身份说明。
+  const rawName = cutAtFieldLabel(grab(block,
+    /(?:申请人|被申请人|原告|被告)[一二三四五六七八九十\d]*(?:（[^）]*）)?\s*[:：][ \t]*([^\n，,。；;：:]{2,50})/))
+  // 法人/非法人组织：标签后没直接写公司名（例如另起一行「名称：…」）时改取名称字段；
+  // 绝不能退到「经营者 / 法定代表人」的姓名，申请人要写公司名称。
+  const orgName = cutAtFieldLabel(grab(block,
+    /(?:单位名称|名称|字号)\s*[:：][ \t]*([^\n，,。；;：:]{2,50})/))
+  const isLabelWord = /^(?:名称|姓名|单位|法人|经营者|法定代表人|负责人)$/.test(rawName)
+  p.name = await tok(org ? ((rawName && !isLabelWord) ? rawName : orgName) : rawName, '姓名', 'name')
   p.sex = grab(block, /[，,、\s](男|女)[，,、\s]/)
   p.nation = grab(block, /(?:民族\s*[:：][ \t]*|[，,、\s])([\u4e00-\u9fa5]{1,6}族)(?=[，,、\s]|$)/)
   p.birth = normDate(grab(block, /(\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日)\s*出生/)
@@ -161,7 +180,7 @@ async function fillNarrativeParty(block: string, p: Party): Promise<Party> {
   // 住所地在叙述式里常无冒号且以句号收尾，句号必须一并截断，否则会吃进下一行「法定代表人：…」。
   // 拍照件/OCR 常写成「住安徽省…」而非「住所地：…」，且行末硬换行经 compact 后标签与值粘连、
   // 冒号丢失：地址、证件号、电话三类标签统一放行「标签 + 可选冒号」。
-  const rawAddress = grab(block, /(?:住所|住址|住)\s*地?\s*[:：]?[ \t]*([^\n，,；;。]{4,120})/)
+  const rawAddress = cutAtFieldLabel(grab(block, /(?:住所|住址|住)\s*地?\s*[:：]?[ \t]*([^\n，,；;。]{4,120})/))
   p.address = await tok(rawAddress, '住所地', 'address')
   p.district = await tok(districtOf(rawAddress), '住所地', 'address')
   // 法人取营业执照统一社会信用代码并去除号码后的（1-1）；自然人取身份证号
@@ -177,16 +196,26 @@ async function fillNarrativeParty(block: string, p: Party): Promise<Party> {
 async function fillTaggedParty(block: string, p: Party): Promise<Party> {
   p.subjectType = detectSubjectType(block)
   const org = p.subjectType === '法人' || p.subjectType === '非法人组织'
-  const nameChinese = grab(block, /(?:^|[\n\r，,；;。])姓名\s*[:：][ \t]*([\u4e00-\u9fa5·]{2,20})/)
-  const nameOrg = grab(block, /(?:^|[^位])名称\s*[:：][ \t]*([^\n，,；;。]{2,50})/)
-  p.name = await tok(org ? (nameOrg || nameChinese) : (nameChinese || nameOrg), '姓名', 'name')
+  const nameChinese = cutAtFieldLabel(grab(block, /(?:^|[\n\r，,；;。])姓名\s*[:：][ \t]*([\u4e00-\u9fa5·]{2,20})/))
+  const nameOrg = cutAtFieldLabel(grab(block, /(?:单位名称|名称|字号)\s*[:：][ \t]*([^\n，,；;。]{2,50})/))
+  // 「原告（法人）/申请人：颍泉区雅格电器经营部」没有「名称：」标签时，
+  // 公司名就写在当事人标签后面；法人不能拿经营者/法定代表人的「姓名：」顶替。
+  const partyRaw = cutAtFieldLabel(grab(block,
+    /(?:原告|申请人|被申请人|被告)[一二三四五六七八九十\d]*(?:（[^）]*）)?\s*[:：]?[ \t]*([^\n，,；;：:]{2,50})/))
+  const partyLine = /^(?:名称|姓名|单位|性别|民族|住所|住址|地址|电话)$/.test(partyRaw) ? '' : partyRaw
+  // 起诉状切块时「原告（法人）」标签本身被去掉，块首可能就是公司名（后接住所地等标签）
+  const leadRaw = cutAtFieldLabel(String(block || '').replace(/^[\s\n\r]+/, '').split(/[，,。；;：:\n\r]/)[0] || '')
+  const leadLikeLabel = /^(?:名称|姓名|单位|性别|民族|住所|住址|地址|电话|出生|证件|法定代表|负责人|经营|原告|被告|申请|诉讼|事实)/.test(leadRaw)
+  const leadName = !leadLikeLabel && leadRaw.length >= 2 && leadRaw.length <= 40 ? leadRaw : ''
+  const rawName = org ? (nameOrg || partyLine || leadName) : (nameChinese || nameOrg || partyLine)
+  p.name = await tok(rawName, '姓名', 'name')
   p.sex = grab(block, /性别\s*[:：][ \t]*(男|女)/)
   p.birth = grab(block, /(?:出生(?:日期|年月)?|生日)\s*[:：][ \t]*(\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日|\d{4}-\d{1,2}-\d{1,2})/)
   p.nation = grab(block, /民族\s*[:：][ \t]*([\u4e00-\u9fa5]{1,6})/)
   // 多个电话号码只填写第一个
   p.phone = await tok(firstMobile(grab(block, PHONE_LABEL)), '联系电话', 'phone')
   p.id = await tok(extractId(block, p.subjectType), '证件号码', 'idCard')
-  const rawAddress = grab(block, /(?:住所地|住址|地址|住所)\s*[:：][ \t]*([^\n]{4,120})/)
+  const rawAddress = cutAtFieldLabel(grab(block, /(?:住所地|住址|地址|住所)\s*[:：][ \t]*([^\n]{4,120})/))
   p.address = await tok(rawAddress, '住所地', 'address')
   p.district = await tok(districtOf(rawAddress), '住所地', 'address')
   // 法人块里的法定代表人信息不是当事人本人的自然人属性

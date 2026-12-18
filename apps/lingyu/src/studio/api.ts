@@ -96,6 +96,7 @@ async function parseFile(readPath: string, name: string, format: string, sourceP
   doc.pages = parsed.pages
   doc.outline = parsed.outline ?? []
   doc.headingHints = parsed.headingHints
+  doc.readingUnits = parsed.readingUnits
   doc.sourcePath = sourcePath
   if (readPath !== sourcePath) doc.renderPath = readPath
   return doc

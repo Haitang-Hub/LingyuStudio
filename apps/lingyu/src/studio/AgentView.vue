@@ -1,18 +1,20 @@
 <script setup lang="ts">
-import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, nextTick, onMounted, onActivated, onDeactivated, onBeforeUnmount } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
+import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { open } from '@tauri-apps/plugin-dialog'
 import {
   Bot, User, Paperclip, Send, ShieldCheck, Settings2, Check, Wrench, FileText, Plus,
   X, Search, ChevronRight, Sparkles, FileSpreadsheet, FolderOpen, Clock, Trash2,
   Command, CornerDownLeft, FileSearch, BadgeCheck, ScanEye, ExternalLink,
-  LoaderCircle, MessageSquare, Layers3,
+  LoaderCircle, MessageSquare, Layers3, FilePlus2,
 } from 'lucide-vue-next'
 import { AI_PROVIDER_PRESETS, DEFAULT_AI_MODEL, matchAiProvider } from '@lingyu/shared'
 import { getModelConfig, fetchModels, testModel, type ChatMessage } from './ai/model'
 import { tokenize, detokenize, assertClean } from './ai/pipeline'
 import { attachFile, newAgentContext, runAgent, type AgentContext } from './ai/tools'
-import { readTemplate } from './ai/ingest'
+import { ingestBytes, readTemplate } from './ai/ingest'
+import { collectDropped, foldersNotice, listNames, extOfName } from './dropFiles'
 import { saveMaskSettings } from './mask-actions'
 
 const props = defineProps<{ queueCollapsed?: boolean; toolsCollapsed?: boolean; ctxWidth?: number; toolsWidth?: number }>()
@@ -137,6 +139,22 @@ const attached = computed(() => activeSession.value.attached)
 const input = ref('')
 const busy = ref(false)
 const step = ref('')
+
+/** 拖入文档先落在输入框（附件 chip），发送时才做本地脱敏并 attach 到会话 */
+interface PendingDoc { id: number; name: string; path?: string; bytes?: Uint8Array }
+const AGENT_DROP_EXTS = ['docx', 'pdf', 'txt', 'md', 'csv', 'json', 'xml', 'log', 'png', 'jpg', 'jpeg', 'bmp', 'webp', 'xlsx', 'xlsm', 'xls']
+const AGENT_DROP_HINT = '支持 Word / PDF / 表格 / 文本 / 图片，可一次拖入多份'
+const pendingDocs = ref<PendingDoc[]>([])
+const dragging = ref(false)
+const dropNotice = ref<{ text: string; error: boolean } | null>(null)
+let pendingSeq = 1
+let dragDepth = 0
+let dropNoticeTimer: number | undefined
+let viewActive = true
+let disposed = false
+let dropToken = 0
+let unlistenDrop: (() => void) | null = null
+
 const cfg = ref({ ...DEFAULT_AI_MODEL })
 const providerId = ref(matchAiProvider(cfg.value.baseUrl))
 const showSettings = ref(false)
@@ -275,6 +293,8 @@ function toggleGroup(key: string) {
 async function switchSession(id: number) {
   activeSessionId.value = id
   showSkillPicker.value = false
+  pendingDocs.value = []
+  dropNotice.value = null
   await scroll()
 }
 
@@ -284,6 +304,8 @@ function newSession() {
   activeSessionId.value = s.id
   showSkillPicker.value = false
   input.value = ''
+  pendingDocs.value = []
+  dropNotice.value = null
 }
 
 function deleteSession(id: number) {
@@ -452,6 +474,157 @@ async function addFiles() {
   await scroll()
 }
 
+/* ---------------- 拖入文档：先落到输入框，发送时统一脱敏上传 ---------------- */
+
+function showDropNotice(text: string, error = false): void {
+  dropNotice.value = { text, error }
+  if (dropNoticeTimer) window.clearTimeout(dropNoticeTimer)
+  dropNoticeTimer = window.setTimeout(() => { dropNotice.value = null }, 5000)
+}
+
+function clearDropNotice(): void {
+  dropNotice.value = null
+  if (dropNoticeTimer) window.clearTimeout(dropNoticeTimer)
+}
+
+function hasFiles(e: DragEvent): boolean {
+  return Array.from(e.dataTransfer?.types ?? []).includes('Files')
+}
+
+function onDragEnter(e: DragEvent): void {
+  if (!hasFiles(e)) return
+  dragDepth++
+  dragging.value = true
+}
+
+function onDragOver(e: DragEvent): void {
+  if (!hasFiles(e)) return
+  e.preventDefault()
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
+  if (!dragging.value) dragging.value = true
+}
+
+function onDragLeave(e: DragEvent): void {
+  if (!hasFiles(e) && !dragging.value) return
+  dragDepth = Math.max(0, dragDepth - 1)
+  if (!dragDepth) dragging.value = false
+}
+
+function onDrop(e: DragEvent): void {
+  if (!hasFiles(e)) return
+  e.preventDefault()
+  dragDepth = 0
+  dragging.value = false
+  const { files, folders } = collectDropped(e.dataTransfer)
+  if (folders.length) showDropNotice(foldersNotice(folders), true)
+  if (files.length) void addDropped(files)
+  else if (!folders.length) showDropNotice('没有拖入文件，请把文档拖到页面添加到输入框', true)
+}
+
+/** HTML5 的 File 通常没有磁盘路径，直接读字节；有路径时保留路径供 ingestFile 走编码探测 */
+async function addDropped(files: File[]): Promise<void> {
+  const usable: PendingDoc[] = []
+  const bad: string[] = []
+  const empty: string[] = []
+  for (const f of files) {
+    if (!AGENT_DROP_EXTS.includes(extOfName(f.name))) { bad.push(f.name); continue }
+    if (!f.size) { empty.push(f.name); continue }
+    const path = (f as File & { path?: string }).path
+    if (path) {
+      usable.push({ id: pendingSeq++, name: baseName(path), path })
+      continue
+    }
+    try {
+      usable.push({ id: pendingSeq++, name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) })
+    } catch {
+      bad.push(f.name)
+    }
+  }
+  if (bad.length) showDropNotice(`不支持的文件：${listNames(bad)}（${AGENT_DROP_HINT}）`, true)
+  else if (empty.length) showDropNotice(`文件是空的，无法添加：${listNames(empty)}`, true)
+  else clearDropNotice() // 全部有效：附件 chip 本身就是反馈，清掉可能残留的旧提示
+  if (!usable.length) return
+  pendingDocs.value.push(...usable)
+}
+
+function addDroppedPaths(paths: string[]): void {
+  const usable: PendingDoc[] = []
+  const bad: string[] = []
+  for (const p of paths) {
+    if (!AGENT_DROP_EXTS.includes(extOfName(baseName(p)))) { bad.push(baseName(p)); continue }
+    usable.push({ id: pendingSeq++, name: baseName(p), path: p })
+  }
+  if (bad.length) showDropNotice(`不支持的文件：${listNames(bad)}（${AGENT_DROP_HINT}）`, true)
+  else clearDropNotice()
+  if (!usable.length) return
+  pendingDocs.value.push(...usable)
+}
+
+function removePending(id: number): void {
+  pendingDocs.value = pendingDocs.value.filter(d => d.id !== id)
+}
+
+/** 发送前才处理附件：本地 ingest + tokenize，原文不进会话/不出网 */
+async function attachPending(): Promise<string[]> {
+  const docs = [...pendingDocs.value]
+  pendingDocs.value = []
+  const names: string[] = []
+  for (const d of docs) {
+    try {
+      let name = d.name
+      let secrets: string[]
+      let note: string | undefined
+      if (d.path) {
+        const r = await attachFile(d.path, ctx.value)
+        name = r.name
+        secrets = r.secrets
+        note = r.note
+      } else {
+        const doc = await ingestBytes(d.name, d.bytes ?? new Uint8Array())
+        const t = await tokenize(doc.text)
+        secrets = t.secrets
+        note = doc.note
+        ctx.value.docs.set(doc.name, t.masked)
+      }
+      activeSession.value.secrets.push(...secrets)
+      if (!activeSession.value.attached.includes(name)) activeSession.value.attached.push(name)
+      pushMessage({
+        role: 'system',
+        text: `已添加 ${name} · 本地脱敏 ${secrets.length} 类${note ? ' · ' + note : ''}`,
+      })
+      names.push(name)
+    } catch (e) {
+      pushMessage({ role: 'system', text: `添加失败：${d.name}（${e instanceof Error ? e.message : String(e)}）` })
+    }
+  }
+  return names
+}
+
+/** 主窗口当前关闭了原生拖放，这里只作兜底；HTML5 拖放是主路径 */
+function attachNativeDrop(): void {
+  const token = ++dropToken
+  void getCurrentWebview().onDragDropEvent((event) => {
+    if (!viewActive || disposed) return
+    const payload = event.payload
+    if (payload.type === 'enter') dragging.value = true
+    else if (payload.type === 'leave') dragging.value = false
+    else if (payload.type === 'drop') {
+      dragging.value = false
+      const paths = (payload as { paths?: string[] }).paths ?? []
+      if (paths.length) addDroppedPaths(paths)
+    }
+  }).then((unlisten) => {
+    if (disposed || token !== dropToken || unlistenDrop) unlisten()
+    else unlistenDrop = unlisten
+  }).catch(() => { /* 非 Tauri 环境由 HTML5 拖放兜底 */ })
+}
+
+function detachNativeDrop(): void {
+  dropToken++
+  unlistenDrop?.()
+  unlistenDrop = null
+}
+
 async function pickTemplate() {
   const picked = await open({
     multiple: false, title: '选择案管导入模板（供工具生成 Excel）',
@@ -550,8 +723,8 @@ function docSecrets(): string[] { return activeSession.value.secrets }
 
 async function send() {
   const raw = input.value.trim()
-  if (!raw || busy.value) return
-  const { text, skill } = resolveSkill(raw)
+  const hasPending = pendingDocs.value.length > 0
+  if ((!raw && !hasPending) || busy.value) return
   const c = await getModelConfig()
   if (!c.baseUrl || !c.apiKey) {
     pushMessage({ role: 'system', text: '请点击右上角「模型设置」填写 API 地址与 Key' })
@@ -559,16 +732,24 @@ async function send() {
     return
   }
 
+  // 附件先落会话：关联工作文件 → 本地 ingest + tokenize（原文只留本机）
+  const pendingNames = pendingDocs.value.map(d => d.name)
+  if (pendingNames.length) ensureWorkspaceSession(pendingNames)
+  const attachedNames = await attachPending()
+  const question = raw || `请阅读已添加的文档${attachedNames.length ? `（${attachedNames.join('、')}）` : ''}并总结要点`
+  const { text, skill } = resolveSkill(question)
+
   input.value = ''
   showSkillPicker.value = false
   if (activeSession.value.title === '未命名会话' || activeSession.value.title === '自由会话') {
-    activeSession.value.title = raw.length > 18 ? raw.slice(0, 18) + '…' : raw
+    const label = raw || attachedNames[0] || '文档会话'
+    activeSession.value.title = label.length > 18 ? label.slice(0, 18) + '…' : label
   }
 
   const t = await tokenize(text)
   const secrets = [...new Set([...t.secrets, ...docSecrets()])]
   assertClean(t.masked, secrets)
-  pushMessage({ role: 'user', text: raw, skill })
+  pushMessage({ role: 'user', text: question, skill })
 
   const work: ChatMessage[] = [
     { role: 'system', content: SYSTEM_PROMPT },
@@ -617,13 +798,33 @@ function onKeydown(e: KeyboardEvent) {
   if (showSettings.value) closeSettings()
 }
 
-onMounted(() => window.addEventListener('keydown', onKeydown))
-onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
+onMounted(() => {
+  window.addEventListener('keydown', onKeydown)
+  attachNativeDrop()
+})
+onActivated(() => { viewActive = true })
+onDeactivated(() => {
+  viewActive = false
+  dragDepth = 0
+  dragging.value = false
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeydown)
+  disposed = true
+  detachNativeDrop()
+  if (dropNoticeTimer) window.clearTimeout(dropNoticeTimer)
+})
 </script>
 
 <template>
 <div class="ag" :class="{ 'queue-hidden': props.queueCollapsed, 'tools-hidden': props.toolsCollapsed }"
-  :style="{ '--ctx-w': (props.ctxWidth || 250) + 'px', '--tools-w': (props.toolsWidth || 290) + 'px' }">
+  :style="{ '--ctx-w': (props.ctxWidth || 250) + 'px', '--tools-w': (props.toolsWidth || 290) + 'px' }"
+  @dragenter.stop="onDragEnter" @dragover.stop="onDragOver" @dragleave.stop="onDragLeave" @drop.stop="onDrop">
+  <div v-if="dragging" class="ag-drop">
+    <div class="ag-drop-glyph"><FilePlus2 :size="30" :stroke-width="1.5" /></div>
+    <strong>松开添加到输入框</strong>
+    <span>{{ AGENT_DROP_HINT }}</span>
+  </div>
   <!-- 左栏：工作文件 / 历史会话 -->
   <aside v-if="!props.queueCollapsed" class="ag-left">
     <div class="side-head">
@@ -742,11 +943,19 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
         <span class="composer-spacer"></span>
         <span class="draft-hint"><CornerDownLeft :size="11" /> Enter 发送 · Shift+Enter 换行</span>
       </div>
+      <div v-if="pendingDocs.length" class="pending-docs">
+        <span class="pending-label"><Paperclip :size="11" /> 待发送附件</span>
+        <span v-for="d in pendingDocs" :key="d.id" class="pending-chip">
+          <FileText :size="12" /> <span class="pending-name">{{ d.name }}</span>
+          <button class="pending-remove" type="button" :title="`移除 ${d.name}`" @click="removePending(d.id)"><X :size="11" /></button>
+        </span>
+      </div>
+      <div v-if="dropNotice" class="drop-notice" :class="{ error: dropNotice.error }">{{ dropNotice.text }}</div>
       <div class="input-row">
         <textarea ref="inputEl" v-model="input" rows="3"
-          placeholder="描述你想做的事，或输入 / 调用技能…"
+          placeholder="描述你想做的事，或输入 / 调用技能…（可把文档直接拖到页面）"
           @keydown="onComposerKeydown"></textarea>
-        <button class="btn primary send" :disabled="busy || !input.trim()" @click="send"><Send :size="15" /> 发送</button>
+        <button class="btn primary send" :disabled="busy || (!input.trim() && !pendingDocs.length)" @click="send"><Send :size="15" /> 发送</button>
       </div>
     </div>
   </main>
@@ -877,8 +1086,13 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 </template>
 
 <style scoped>
-.ag { display: flex; height: 100%; min-height: 0; background: var(--bg); }
+.ag { position: relative; display: flex; height: 100%; min-height: 0; background: var(--bg); }
 .ag.queue-hidden .ag-left, .ag.tools-hidden .ag-right { display: none; }
+.ag-drop { position: absolute; inset: 0; z-index: 60; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; background: rgba(212,222,235,.92); backdrop-filter: blur(3px); pointer-events: none; animation: ag-fade .16s ease-out; }
+.ag-drop-glyph { width: 62px; height: 62px; display: grid; place-items: center; border-radius: 18px; background: #fff; color: var(--accent); box-shadow: 0 14px 30px rgba(15,23,42,.13); }
+.ag-drop strong { font-size: 15px; color: #1f3b52; }
+.ag-drop span { font-size: 11px; color: var(--muted); }
+@keyframes ag-fade { from { opacity: 0; } to { opacity: 1; } }
 
 /* ---------- 侧栏通用 ---------- */
 .ag-left, .ag-right { flex: none; display: flex; flex-direction: column; min-height: 0; background: var(--panel); }
@@ -957,6 +1171,14 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 /* 输入区 */
 .composer { position: relative; flex: none; margin-top: 10px; background: #fff; border: 1px solid var(--border); border-radius: 12px; padding: 8px 10px 10px; box-shadow: 0 2px 10px rgba(15, 23, 42, .04); }
 .composer-tools { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
+.pending-docs { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 6px; padding: 5px 7px; border: 1px dashed var(--border-strong); border-radius: 8px; background: var(--panel-alt); }
+.pending-label { display: inline-flex; align-items: center; gap: 4px; font-size: 10px; color: var(--muted); }
+.pending-chip { display: inline-flex; align-items: center; gap: 4px; max-width: 240px; padding: 3px 5px 3px 7px; border: 1px solid #cfe2ee; border-radius: 999px; background: #fff; color: var(--accent); font-size: 11px; }
+.pending-name { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.pending-remove { display: inline-grid; place-items: center; width: 16px; height: 16px; padding: 0; border: none; border-radius: 50%; background: transparent; color: var(--muted); }
+.pending-remove:hover { background: var(--accent-soft); color: var(--red); }
+.drop-notice { margin-bottom: 6px; padding: 5px 8px; border-radius: 6px; background: var(--accent-soft); color: var(--accent); font-size: 11px; line-height: 1.5; }
+.drop-notice.error { background: #fff1f0; color: var(--red); }
 .tool-chip { display: inline-flex; align-items: center; gap: 4px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 999px; background: var(--panel-alt); color: var(--muted); font-size: 11px; }
 .tool-chip:hover { background: var(--accent-soft); color: var(--accent); border-color: #cfe2ee; }
 .composer-spacer { flex: 1; }

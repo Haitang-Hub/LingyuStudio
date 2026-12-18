@@ -151,11 +151,12 @@ const EXTRACT_SYSTEM = `你是法律文书要素抽取器。从起诉状文本�
 5. 输出结构：
 {
   "caseType": "案由",
-  "plaintiff": {"name","sex","birth","nation","phone","address","id"},
-  "defendants": [{"name","sex","birth","nation","phone","address","id"}],
+  "plaintiff": {"name","subjectType","sex","birth","nation","phone","address","id"},
+  "defendants": [{"name","subjectType","sex","birth","nation","phone","address","id"}],
   "agent": {"name","org","phone"},
   "claims": {"principal","interest","total","lawyerFee","loanDate","dueDate","rateTable","rateText"}
-}`
+}
+6. subjectType 取「自然人」或「法人」（含公司、企业、合伙企业、个体工商户等）；法人的 name 必须是单位名称，id 必须是统一社会信用代码，严禁把经营者、法定代表人、负责人的姓名或身份证号当作法人的 name / id。`
 
 /**
  * 本地规则抽取（Excel 工具专用，不调用模型）。
@@ -184,19 +185,27 @@ export async function extractFields(
   try {
     const d = res.data as any
     const f = emptyCase()
-    const normParty = (p: any): Party => ({
-      name: String(p?.name || ''), sex: String(p?.sex || ''), birth: String(p?.birth || ''),
-      nation: String(p?.nation || ''), phone: String(p?.phone || ''),
-      address: String(p?.address || ''), id: String(p?.id || ''),
-    })
+    const normParty = (p: any): Party => {
+      const subjectType = /法人|非法人组织|公司|企业|个体工商户|个体户/.test(String(p?.subjectType || ''))
+        ? '法人' : '自然人'
+      const org = subjectType === '法人'
+      return {
+        name: String(p?.name || ''), sex: org ? '' : String(p?.sex || ''),
+        birth: org ? '' : String(p?.birth || ''), nation: org ? '' : String(p?.nation || ''),
+        phone: String(p?.phone || ''), address: String(p?.address || ''),
+        id: String(p?.id || ''), subjectType,
+      }
+    }
     f.caseType = String(d.caseType || '')
     f.plaintiff = normParty(d.plaintiff)
+    f.plaintiffs = [f.plaintiff]
     f.defendants = Array.isArray(d.defendants) && d.defendants.length
       ? d.defendants.map(normParty) : [emptyCase().plaintiff]
     f.agent = {
       name: String(d.agent?.name || ''), org: String(d.agent?.org || ''),
       phone: String(d.agent?.phone || ''),
     }
+    f.agents = [emptyAgent()]
     const num = (v: any) => { const n = Number(String(v ?? '').replace(/[^\d.]/g, '')); return Number.isFinite(n) ? n : 0 }
     const principal = num(d.claims?.principal)
     const interest = num(d.claims?.interest)
@@ -232,6 +241,9 @@ export async function checkFields(fields: CaseFields): Promise<CheckItem[]> {
     const id = p.id || ''
     if (/〔/.test(id)) {
       out.push({ level: 'ok', text: `${label}证件号已脱敏，还原后建议人工复核校验位` })
+    } else if (id && (p.subjectType === '法人' || p.subjectType === '非法人组织')) {
+      // 法人证件号是统一社会信用代码（18 位数字/大写字母），不按身份证校验位检查
+      if (!/^[0-9A-Z]{18}$/.test(id)) out.push({ level: 'warn', text: `${label}统一社会信用代码格式异常` })
     } else if (id && !validId(id)) {
       out.push({ level: 'warn', text: `${label}身份证校验位不通过` })
     }

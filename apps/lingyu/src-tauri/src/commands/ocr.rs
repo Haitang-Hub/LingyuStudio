@@ -250,6 +250,17 @@ pub fn ocr_recognize(
     result
 }
 
+/// PP-OCRv4 对形近字「颍 / 颖」存在系统性误判：阜阳四区县
+/// 「颍泉 / 颍东 / 颍州 / 颍上」常被稳定识别成「颖X」（both yǐng，右半同为「顷」，
+/// 且「颖」在训练语料里是高频常用字，「颍」几乎只出现在这些地名里）。
+/// 「颖泉 / 颖东 / 颖州 / 颖上」均非合法词，按已知地名定向纠偏，误伤极低。
+fn correct_yings(text: &str) -> String {
+    text.replace("颖泉", "颍泉")
+        .replace("颖东", "颍东")
+        .replace("颖州", "颍州")
+        .replace("颖上", "颍上")
+}
+
 /// 引擎响应 → 契约结构：code 100 出行、101 无文字、其它为协议错误
 fn map_engine_result(res: &Value) -> Value {
     let code = res.get("code").and_then(Value::as_i64).unwrap_or(-1);
@@ -264,7 +275,7 @@ fn map_engine_result(res: &Value) -> Value {
     let lines: Vec<Value> = data
         .iter()
         .filter_map(|d| {
-            let text = d.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+            let text = correct_yings(d.get("text").and_then(Value::as_str).unwrap_or(""));
             let score = d.get("score").and_then(Value::as_f64).unwrap_or(0.0);
             let pts: Vec<[f64; 2]> = d
                 .get("box")
@@ -319,4 +330,29 @@ pub fn spawn_idle_reaper(app: tauri::AppHandle) {
             inner.recycle();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::correct_yings;
+
+    #[test]
+    fn corrects_fuyang_districts() {
+        assert_eq!(correct_yings("颖泉区"), "颍泉区");
+        assert_eq!(correct_yings("颍东区"), "颍东区");
+        assert_eq!(correct_yings("颖州区"), "颍州区");
+        assert_eq!(correct_yings("安徽省颖上县"), "安徽省颍上县");
+    }
+
+    #[test]
+    fn leaves_other_text_untouched() {
+        // 单字「颖」（人名/聪颖）及其它词不应被改动
+        assert_eq!(correct_yings("聪颖"), "聪颖");
+        assert_eq!(correct_yings("李颖"), "李颖");
+        assert_eq!(correct_yings("新颖"), "新颖");
+        // 「颍」本来正确时不重复叠加
+        assert_eq!(correct_yings("颍州区"), "颍州区");
+        // 一句里同时出现错字地名与人名，只改地名
+        assert_eq!(correct_yings("原告李颖住颖泉区"), "原告李颖住颍泉区");
+    }
 }

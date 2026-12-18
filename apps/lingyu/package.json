@@ -1,7 +1,7 @@
 {
   "name": "@lingyu/lingyu",
   "productName": "灵屿工作室",
-  "version": "0.2.0",
+  "version": "0.2.2",
   "description": "灵屿：本地文档工作台 + 灵动岛敏感信息屏蔽",
   "private": true,
   "type": "module",

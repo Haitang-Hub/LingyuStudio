@@ -139,6 +139,28 @@ function applyTextEditsToDoc(doc: DocIR, edits: MaskOutcome['textEdits']): void 
     const text = pageTextById.get(b.id)
     return text !== undefined ? { ...b, text } : { ...b, text: consumeEditsInParts([b.text], pending)[0] ?? b.text }
   })
+  // OOXML 阅读单元（段落 / 表格行）此前只在打开文档时解析一次，屏蔽/替换后
+  // 阅读视图优先按它渲染，导致界面仍显示原文。用独立编辑副本逐单元同步，
+  // 保证表格单元格与段落文字都跟着工作副本更新；表格 text 由 cells 重建供页码定位。
+  if (doc.readingUnits?.length) {
+    const unitPending = edits.map((e) => ({ ...e }))
+    doc.readingUnits = doc.readingUnits.map((unit) => {
+      if (unit.kind === 'table' && unit.cells?.length) {
+        const cells = consumeEditsInParts(unit.cells, unitPending)
+        return { ...unit, cells, text: cells.join(' ') }
+      }
+      const [text] = consumeEditsInParts([unit.text], unitPending)
+      return { ...unit, text: text ?? unit.text }
+    })
+  }
+  // 标题提示同样按新文本更新，否则屏蔽后标题匹配不上、阅读排版会丢失居中/加粗
+  if (doc.headingHints?.length) {
+    const hintPending = edits.map((e) => ({ ...e }))
+    doc.headingHints = doc.headingHints.map((h) => ({
+      ...h,
+      text: consumeEditsInParts([h.text], hintPending)[0] ?? h.text,
+    }))
+  }
   // 目录按更新后的页文本重新推断：旧做法是拿「剩余编辑」猜着改截断标题，
   // 屏蔽后正文与目录容易错位（页码、标题前缀对不上），导致跳转与标题样式失配。
   doc.outline = inferOutline(doc.pages || [])
