@@ -134,7 +134,26 @@ const RELEASE_NOTES_V022 = [
   '',
   `完整记录：${REPO_URL}/releases/tag/v0.2.2`,
 ].join('\n')
+const RELEASE_NOTES_V023 = [
+  '灵屿工作室 v0.2.3 —— 用户信息导出重构为 CSV / TXT 两种格式，OCR 屏蔽与还原合并为切换按钮。',
+  '',
+  '【提取页导出】',
+  '· 导出菜单改为「CSV / TXT」下拉：CSV 为单表头筛查表（来源文档 + 全部案件要素列 + 全部人员字段列，每位人员一行），便于筛选核对',
+  '· TXT 按文档分段展示案件要素与人员，便于人工阅读；导出范围始终为全部文档',
+  '',
+  '【OCR 扫描】',
+  '· 「屏蔽全文 / 还原全文」合并为一个切换按钮，按当前是否已屏蔽自动切换动作，并补充「恢复原文」入口',
+  '',
+  `完整记录：${REPO_URL}/releases/tag/v0.2.3`,
+].join('\n')
 const FALLBACK_RELEASES: ReleaseItem[] = [
+  {
+    tag_name: 'v0.2.3',
+    name: '灵屿工作室 v0.2.3',
+    body: RELEASE_NOTES_V023,
+    published_at: '2026-12-20T03:30:00Z',
+    html_url: 'https://github.com/Haitang-Hub/LingyuStudio/releases/tag/v0.2.3',
+  },
   {
     tag_name: 'v0.2.2',
     name: '灵屿工作室 v0.2.2',
@@ -181,7 +200,7 @@ async function loadAppVersion() {
   try {
     appVersion.value = await getVersion()
   } catch {
-    appVersion.value = '0.2.2'
+    appVersion.value = '0.2.3'
   }
 }
 
@@ -342,6 +361,9 @@ const replaceHits = computed(() => isWord.value ? hitsForField(searchQuery.value
 const replaceCount = computed(() => replaceHits.value.length)
 const downloadOpen = ref(false)
 const downloadWrapRef = ref<HTMLElement | null>(null)
+/** 人员信息页导出菜单：CSV / TXT */
+const userExportOpen = ref(false)
+const userExportWrapRef = ref<HTMLElement | null>(null)
 
 /* ---------------- 原文件 / 修改后对比分栏 ---------------- */
 const compareOn = ref(false)
@@ -2549,6 +2571,7 @@ function onViewerKeydown(event: KeyboardEvent) {
     else if (redactMode.value) { event.preventDefault(); redactMode.value = false }
     else if (searchOpen.value) { event.preventDefault(); closeSearch() }
     else if (downloadOpen.value) { event.preventDefault(); downloadOpen.value = false }
+    else if (userExportOpen.value) { event.preventDefault(); userExportOpen.value = false }
     return
   }
   if (typing) return
@@ -2577,11 +2600,24 @@ function onGlobalPointerDown(event: PointerEvent) {
   if (downloadOpen.value && downloadWrapRef.value && !downloadWrapRef.value.contains(target)) {
     downloadOpen.value = false
   }
+  if (userExportOpen.value && userExportWrapRef.value && !userExportWrapRef.value.contains(target)) {
+    userExportOpen.value = false
+  }
 }
 
 function toggleDownload() {
   const next = !downloadOpen.value
   downloadOpen.value = next
+}
+
+function toggleUserExport() {
+  const next = !userExportOpen.value
+  userExportOpen.value = next
+}
+
+async function exportUserInfo(format: 'csv' | 'txt') {
+  userExportOpen.value = false
+  await userInfoRef.value?.exportData(format)
 }
 
 onMounted(() => {
@@ -2702,7 +2738,19 @@ onMounted(() => {
           <button class="top-btn" @click="userInfoRef?.openAddPicker()"><FilePlus2 :size="15" /> 添加文档</button>
           <button class="top-btn" :disabled="!userInfoRef?.getItemCount()" @click="userInfoRef?.reextract()"><RefreshCw :size="15" /> 重新提取</button>
           <button class="top-btn" :disabled="!userInfoRef?.getItemCount()" @click="userInfoRef?.clearAll()"><Trash2 :size="15" /> 清空</button>
-          <button class="top-btn primary" :disabled="!userInfoRef?.getItemCount()" @click="userInfoRef?.exportCsv()"><Download :size="15" /> 导出 CSV</button>
+          <div ref="userExportWrapRef" class="download-wrap">
+            <button class="top-btn primary" :disabled="!userInfoRef?.getItemCount()" @click="toggleUserExport">
+              <Download :size="15" /> 导出 <ChevronDown :size="13" />
+            </button>
+            <div v-if="userExportOpen" class="download-menu" @click.stop>
+              <button :disabled="!userInfoRef?.getItemCount()" @click="exportUserInfo('csv')">
+                <span>导出 CSV</span><small>表格</small>
+              </button>
+              <button :disabled="!userInfoRef?.getItemCount()" @click="exportUserInfo('txt')">
+                <span>导出 TXT</span><small>文本</small>
+              </button>
+            </div>
+          </div>
           <span class="sep"></span>
           <button class="top-btn icon-only" :class="{ on: !queueCollapsed }"
             @click="queueCollapsed = !queueCollapsed"><PanelLeft :size="15" /></button>

@@ -124,6 +124,11 @@ const canExport = computed(() => !!activeItem.value && activeItem.value.status =
 const exportTargets = computed<ScanItem[]>(() => checkedItems.value.filter((i) => i.status === 'done' && i.lines.length > 0))
 const canExportSelected = computed(() => exportTargets.value.length > 0)
 const textEdited = computed(() => !!activeItem.value && activeItem.value.flowText !== activeItem.value.rawText)
+/** 全文是否处于屏蔽状态，供「屏蔽 / 还原」共用按钮切换文案与动作 */
+const fullTextMasked = computed(() => {
+  const item = activeItem.value
+  return !!item && (!!item.beforeMaskText || item.flowText.includes('〔'))
+})
 const charCount = computed(() => (activeItem.value?.flowText || '').replace(/\s/g, '').length)
 
 const filteredLines = computed(() => {
@@ -627,6 +632,12 @@ async function restoreFullText(): Promise<void> {
   }
 }
 
+/** 屏蔽 / 还原共用一个入口：当前已屏蔽则还原，否则执行屏蔽 */
+async function toggleFullTextMask(): Promise<void> {
+  if (fullTextMasked.value) await restoreFullText()
+  else await maskFullText()
+}
+
 /* ---------------- 区域框选 ---------------- */
 
 function pointerPos(event: PointerEvent): { x: number; y: number } | null {
@@ -953,6 +964,7 @@ onBeforeUnmount(() => {
         <span class="dot">·</span>
         <span>{{ charCount }} 字</span>
         <span v-if="textEdited" class="edited">已编辑</span>
+        <button v-if="textEdited" class="link-btn summary-restore" @click="restoreText">恢复原文</button>
       </div>
 
       <div class="search-row">
@@ -983,11 +995,11 @@ onBeforeUnmount(() => {
 
       <div v-else class="text-pane">
         <div class="text-pane-head">
-          <span>可编辑；导出的 TXT 使用此文本</span>
-          <button class="link-btn" :disabled="!activeItem?.flowText.trim() || busy" @click="maskFullText">屏蔽全文</button>
-          <button v-if="activeItem?.beforeMaskText || activeItem?.flowText.includes('〔')" class="link-btn"
-            :disabled="busy" @click="restoreFullText">还原全文</button>
-          <button v-if="textEdited" class="link-btn" @click="restoreText">还原原文</button>
+          <span class="text-pane-hint">可编辑；导出的 TXT 使用此文本</span>
+          <button class="link-btn text-toggle"
+            :disabled="busy || (!fullTextMasked && !activeItem?.flowText.trim())" @click="toggleFullTextMask">
+            {{ fullTextMasked ? '还原' : '屏蔽' }}
+          </button>
         </div>
         <textarea :value="activeItem?.flowText || ''" :disabled="!activeItem"
           spellcheck="false" placeholder="识别后可在此编辑全文" @input="activeItem && (activeItem.flowText = ($event.target as HTMLTextAreaElement).value)" />
@@ -1117,8 +1129,13 @@ onBeforeUnmount(() => {
 .para-text { flex: 1; word-break: break-word; white-space: pre-wrap; }
 .tool-empty { padding: 18px 8px; text-align: center; color: var(--muted); font-size: 11px; }
 .text-pane { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 6px; margin: 0 10px 10px; }
-.text-pane-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 10px; color: var(--muted); }
-.link-btn { margin-left: auto; border: none; background: transparent; color: var(--accent); font-size: 11px; padding: 0; }
+.text-pane-head { display: flex; align-items: center; gap: 6px; font-size: 10px; color: var(--muted); }
+.text-pane-hint { flex: 1; min-width: 0; line-height: 1.4; }
+.text-toggle { flex: none; margin-left: auto; }
+.link-btn { border: 0; background: transparent; color: var(--accent); font-family: inherit; font-size: 11px; font-weight: 400; line-height: inherit; padding: 0; text-decoration: none; white-space: nowrap; cursor: pointer; }
+.link-btn:hover:not(:disabled) { color: var(--accent); opacity: .78; text-decoration: none; }
+.link-btn:disabled { opacity: .45; cursor: not-allowed; }
+.link-btn.summary-restore { margin-left: 1px; }
 .text-pane textarea { flex: 1; min-height: 0; resize: none; padding: 8px; border: 1px solid var(--border); border-radius: 7px; font-size: 11px; line-height: 1.7; background: #fff; color: var(--text); }
 .text-pane textarea:focus { outline: none; border-color: var(--accent); }
 .engine-foot { height: 28px; flex: none; display: flex; align-items: center; gap: 6px; padding: 0 10px; border-top: 1px solid var(--border); font-size: 10px; color: var(--muted); }

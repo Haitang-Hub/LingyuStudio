@@ -49,18 +49,16 @@ jobs:
           releaseName: 灵屿工作室 v__VERSION__
           # 发布说明：应用「关于」页会展示这段内容（离线兜底见 App.vue 的 FALLBACK_RELEASES）
           releaseBody: |
-            灵屿工作室 v0.2.2 —— 信息提取页整页跟随所选文档，Word 屏蔽后阅读视图即时刷新，AI Agent 支持拖入文档。
+            灵屿工作室 v0.2.3 —— 用户信息导出重构为 CSV / TXT 两种格式，OCR 屏蔽与还原合并为切换按钮。
 
-            【提取页】
-            · 整页跟随左栏所选文档：前后不匹配、案件要素、批量替换与人员列表都只显示当前文档，替换统计同步为当前文档口径
-            · 「批量替换并另存」只处理当前文档；左栏卡片直接展示该文档的案件要素与人员摘要；顶栏「导出 CSV」仍导出全部文档
-            · AI 字段抽取新增自然人 / 法人主体类型，法人按单位名称与统一社会信用代码填写，不再被经营者 / 法定代表人顶替
+            【提取页导出】
+            · 导出菜单改为「CSV / TXT」下拉：CSV 为单表头筛查表（来源文档 + 全部案件要素列 + 全部人员字段列，每位人员一行），便于筛选核对
+            · TXT 按文档分段展示案件要素与人员，便于人工阅读；导出范围始终为全部文档
 
-            【修复】
-            · Word 屏蔽 / 还原 / 替换后阅读视图即时刷新，段落与表格单元格同步更新，无需重开文档
-            · OCR 修正阜阳地名「颍泉 / 颍东 / 颍州 / 颍上」被误识别为「颖X」的问题
+            【OCR 扫描】
+            · 「屏蔽全文 / 还原全文」合并为一个切换按钮，按当前是否已屏蔽自动切换动作，并补充「恢复原文」入口
 
-            完整记录：https://github.com/Haitang-Hub/LingyuStudio/releases/tag/v0.2.2
+            完整记录：https://github.com/Haitang-Hub/LingyuStudio/releases/tag/v0.2.3
           generateReleaseNotes: false
           releaseDraft: false
           prerelease: false

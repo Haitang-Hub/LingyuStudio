@@ -13,9 +13,10 @@ import {
 import { ingestFile, ingestBytes } from './ai/ingest'
 import { collectDropped, foldersNotice, listNames, extOfName } from './dropFiles'
 import {
-  extractUserInfo, mergeResults, hasConflict, buildUserInfoCsv,
+  extractUserInfo, hasConflict, buildUserInfoExport,
   buildReplacementRows, placeholderFor, replacementPairs, applyTextReplacements,
   type ExtractResult, type FieldValue, type ExtractedPerson, type CaseFact, type ReplacementRow,
+  type UserExportFormat,
 } from './userinfo/extract'
 
 const props = defineProps<{
@@ -242,8 +243,6 @@ function message(text: string, kind: 'ok' | 'error' = 'ok'): void {
   if (text) noticeTimer = window.setTimeout(() => { notice.value = null }, 6000)
 }
 
-/** 跨文档合并结果：仅用于导出 CSV（导出仍是全部文档） */
-const merged = computed(() => mergeResults(sources.value.map((s) => s.result)))
 const activeSource = computed(() => sources.value.find((s) => s.id === activeId.value) || sources.value[0] || null)
 /** 当前所选文档的提取结果：中栏核对/替换、右栏人员均以此为准 */
 const activeResult = computed<ExtractResult>(() =>
@@ -659,24 +658,32 @@ async function reextract(): Promise<void> {
   await addSources(items)
 }
 
-async function exportCsv(): Promise<void> {
-  const count = merged.value.persons.length
-  if (!count) { message('没有可导出的用户信息', 'error'); return }
-  const csv = buildUserInfoCsv(merged.value)
+/** 导出全部文档；按文档分段，每段含案件要素和人员信息，不带出现位置等附加内容 */
+async function exportData(format: UserExportFormat): Promise<void> {
+  const docs = sources.value.map((s) => ({ name: s.name, result: s.result }))
+  const personCount = docs.reduce((n, d) => n + d.result.persons.length, 0)
+  const factCount = docs.reduce((n, d) => n + d.result.facts.length, 0)
+  if (!personCount && !factCount) { message('没有可导出的案件要素或人员信息', 'error'); return }
+  const ext = format === 'csv' ? 'csv' : 'txt'
+  const content = buildUserInfoExport(docs, format)
   const target = await save({
-    title: '保存用户信息', defaultPath: '用户信息提取.csv',
-    filters: [{ name: 'CSV', extensions: ['csv'] }],
+    title: '保存提取结果', defaultPath: `用户信息提取.${ext}`,
+    filters: [{ name: format === 'csv' ? 'CSV 表格' : 'TXT 文本', extensions: [ext] }],
   })
   if (!target) return
   try {
-    await writeBytes(target, new TextEncoder().encode(csv))
-    message(`已导出 ${count} 人，含字段出处与冲突明细`)
+    await writeBytes(target, new TextEncoder().encode(content))
+    message(`已导出 ${docs.length} 份文档：${factCount} 项案件要素、${personCount} 人（按文档分类）`)
   } catch (e) {
     message(`导出失败：${e instanceof Error ? e.message : String(e)}`, 'error')
   }
 }
 
-defineExpose({ openAddPicker, clearAll, reextract, exportCsv, getItemCount: () => sources.value.length })
+async function exportCsv(): Promise<void> {
+  await exportData('csv')
+}
+
+defineExpose({ openAddPicker, clearAll, reextract, exportCsv, exportData, getItemCount: () => sources.value.length })
 
 onMounted(() => {
   disposed = false

@@ -722,7 +722,22 @@ export function mergeResults(results: ExtractResult[]): ExtractResult {
   }
 }
 
-/* ---------------- CSV 导出 ---------------- */
+/* ---------------- 导出：CSV 单表头筛查表 / TXT 按文档分段 ---------------- */
+
+export interface ExportDoc {
+  /** 源文档文件名，用作分组标题 */
+  name: string
+  result: ExtractResult
+}
+
+export type UserExportFormat = 'csv' | 'txt'
+
+interface ExportSection {
+  name: string
+  facts: Array<[label: string, value: string]>
+  personKeys: string[]
+  persons: string[][]
+}
 
 function uniqueValues(values: string[]): string[] {
   return [...new Set(values.filter(Boolean))]
@@ -744,72 +759,106 @@ function csvCell(v: string): string {
   return `"${out.replace(/"/g, '""')}"`
 }
 
-function padRow(row: string[], width: number): string[] {
-  return [...row, ...Array(Math.max(0, width - row.length)).fill('')]
+function valueText(values: FieldValue[] | undefined): string {
+  return uniqueValues((values ?? []).map((v) => v.value)).join(' / ')
 }
 
-function conflictDetail(c: Conflict): string {
-  return c.values
-    .map((v) => `${v.value}（${uniqueValues(v.where).join('；')}）`)
-    .join(' vs ')
-}
-
-/**
- * 生成一份可直接用 Excel 打开的用户信息 CSV：
- *  - 第一张表：每位人员一行，列从所有识别到的字段动态生成；
- *  - 附带出现文档、出现位置、冲突项及冲突各取值出处；
- *  - 末尾附案件要素核对表：按「文档 × 要素」逐行输出，各文档单独核对前后表述。
- */
-export function buildUserInfoCsv(result: ExtractResult): string {
-  const fieldKeys = uniqueValues(result.persons.flatMap((p) => Object.keys(p.fields)))
+function sortFieldKeys(keys: string[]): string[] {
+  return uniqueValues(keys)
     .filter((k) => k !== 'name')
     .sort((a, b) => {
       const ai = PERSON_FIELD_ORDER.indexOf(a), bi = PERSON_FIELD_ORDER.indexOf(b)
       const ao = ai < 0 ? 999 : ai, bo = bi < 0 ? 999 : bi
       return ao - bo || a.localeCompare(b)
     })
-  const head = [
-    '姓名', '身份', '出现文档',
-    ...fieldKeys.map((k) => FIELD_LABELS[k] || k),
-    '出现处数', '出现位置', '冲突项', '冲突详情',
-  ]
-  const lines: string[] = [head.map(csvCell).join(',')]
+}
 
-  for (const p of result.persons) {
-    const conflicts = result.conflicts.filter((c) => c.subject === p.name)
-    const conflictKeys = Object.entries(p.fields)
-      .filter(([key, vals]) => hasConflict(key, vals))
-      .map(([key]) => FIELD_LABELS[key] || key)
-    const detail = conflicts.map((c) => `${c.field}：${conflictDetail(c)}`).join('；')
-    lines.push([
-      p.name, p.roles.join(' / '), p.documents.join('、'),
-      ...fieldKeys.map((k) => (p.fields[k] ?? []).map((v) => v.value).join(' / ')),
-      String(p.occurrences), uniqueValues(p.where).join('；'),
-      conflictKeys.join('、'), detail,
-    ].map(csvCell).join(','))
+/** TXT 用：只保留真正有内容的文档，人员字段按全局并集排序 */
+function buildSections(docs: ExportDoc[]): ExportSection[] {
+  const personKeys = sortFieldKeys(docs.flatMap((d) => d.result.persons.flatMap((p) => Object.keys(p.fields))))
+  const sections: ExportSection[] = []
+  for (const doc of docs) {
+    const { persons, facts } = doc.result
+    if (!persons.length && !facts.length) continue
+    sections.push({
+      name: doc.name,
+      facts: facts.map((f) => [f.label, valueText(f.values)]),
+      personKeys,
+      persons: persons.map((p) => [
+        p.name,
+        p.roles.join(' / '),
+        ...personKeys.map((k) => valueText(p.fields[k])),
+      ]),
+    })
   }
+  return sections
+}
 
-  if (result.facts.length) {
-    lines.push(padRow([], head.length).map(csvCell).join(','))
-    lines.push(padRow(['案件要素核对（按文档）', '文档', '取值', '该文档内是否冲突', '冲突详情', '出处'], head.length).map(csvCell).join(','))
-    for (const f of result.facts) {
-      const docs = uniqueValues(f.values.flatMap((v) => v.where.map(sourceOf)))
-      for (const doc of docs) {
-        const values = f.values.filter((v) => v.where.some((w) => sourceOf(w) === doc))
-        const whereIn = uniqueValues(values.flatMap((v) => v.where.filter((w) => sourceOf(w) === doc)))
-        const c = result.conflicts.find((x) => x.scope === 'case' && x.field === f.label && x.documents.includes(doc))
-        lines.push(padRow([
-          f.label, doc,
-          values.map((v) => v.value).join(' / '),
-          c ? '是' : '否',
-          c ? conflictDetail(c) : '',
-          whereIn.join('；'),
-        ], head.length).map(csvCell).join(','))
-      }
+/** CSV 是单表头筛查表；TXT 仍按文档分段展示，便于人工阅读 */
+export function buildUserInfoExport(docs: ExportDoc[], format: UserExportFormat): string {
+  return format === 'csv' ? buildExportCsv(docs) : buildExportTxt(buildSections(docs))
+}
+
+/** 单表头：来源文档 + 全部案件要素列 + 全部人员字段列；每位人员一行，案件要素随文档重复填充 */
+function buildExportCsv(docs: ExportDoc[]): string {
+  const factKeys = uniqueValues(docs.flatMap((d) => d.result.facts.map((f) => f.key)))
+  const factLabels = new Map<string, string>()
+  for (const d of docs) {
+    for (const f of d.result.facts) {
+      if (!factLabels.has(f.key)) factLabels.set(f.key, f.label || FIELD_LABELS[f.key] || f.key)
     }
   }
+  const personKeys = sortFieldKeys(docs.flatMap((d) => d.result.persons.flatMap((p) => Object.keys(p.fields))))
+  const head = [
+    '来源文档',
+    ...factKeys.map((k) => factLabels.get(k) || FIELD_LABELS[k] || k),
+    '姓名', '身份',
+    ...personKeys.map((k) => FIELD_LABELS[k] || k),
+  ]
+  const rows: string[][] = [head]
+  for (const d of docs) {
+    const { persons, facts } = d.result
+    if (!persons.length && !facts.length) continue
+    const factMap = new Map(facts.map((f) => [f.key, valueText(f.values)]))
+    const targets: Array<ExtractedPerson | null> = persons.length ? persons : [null]
+    for (const p of targets) {
+      rows.push([
+        d.name,
+        ...factKeys.map((k) => factMap.get(k) || ''),
+        p ? p.name : '',
+        p ? p.roles.join(' / ') : '',
+        ...personKeys.map((k) => (p ? valueText(p.fields[k]) : '')),
+      ])
+    }
+  }
+  return '\uFEFF' + rows.map((row) => row.map(csvCell).join(',')).join('\r\n') + '\r\n'
+}
 
-  return '\uFEFF' + lines.join('\r\n') + '\r\n'
+function buildExportTxt(sections: ExportSection[]): string {
+  if (!sections.length) return '\uFEFF（无提取结果）\r\n'
+  const separator = '----------------------------------------'
+  const blocks = sections.map((s) => {
+    const lines = [`【文档：${s.name}】`, separator, '【案件要素】']
+    if (s.facts.length) s.facts.forEach(([label, value]) => lines.push(`${label}：${value}`))
+    else lines.push('（无）')
+    lines.push('', '【人员信息】')
+    if (s.persons.length) {
+      s.persons.forEach((row) => {
+        lines.push(`姓名：${row[0] || ''}`)
+        lines.push(`身份：${row[1] || ''}`)
+        s.personKeys.forEach((key, i) => {
+          const value = row[i + 2]
+          if (value) lines.push(`${FIELD_LABELS[key] || key}：${value}`)
+        })
+        lines.push('')
+      })
+    } else {
+      lines.push('（无）')
+    }
+    while (lines[lines.length - 1] === '') lines.pop()
+    return lines.join('\r\n')
+  })
+  return '\uFEFF' + blocks.join(`\r\n${separator}\r\n\r\n`) + '\r\n'
 }
 
 /* ---------------- 人员信息批量替换 ---------------- */

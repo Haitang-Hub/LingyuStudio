@@ -6,6 +6,14 @@
 
 ---
 
+## [0.2.3] - 2026-12-20
+
+### 优化
+- 用户信息提取页导出重构为「CSV / TXT」下拉菜单：CSV 改为单表头筛查表（来源文档 + 全部案件要素列 + 全部人员字段列，每位人员一行，案件要素随文档重复填充），便于直接筛选与核对；TXT 按文档分段展示案件要素与人员，便于人工阅读。导出范围仍为全部文档。
+- OCR 扫描页「屏蔽全文 / 还原全文」合并为一个切换按钮，按当前全文是否已屏蔽自动切换动作，并补充「恢复原文」入口。
+
+---
+
 ## [0.2.2] - 2026-12-18
 
 ### 优化
@@ -105,6 +113,7 @@
 - 更新签名私钥经仓库 Secrets 提供；应用内「关于 → 检查更新」拉取更新清单并校验签名。
 - 安装界面固定简体中文；应用名「灵屿工作室」，可执行文件与自启注册表键名保持 `lingyu` / `LingyuStudio` 稳定。
 
+[0.2.3]: https://github.com/Haitang-Hub/LingyuStudio/releases/tag/v0.2.3
 [0.2.2]: https://github.com/Haitang-Hub/LingyuStudio/releases/tag/v0.2.2
 [0.2.1]: https://github.com/Haitang-Hub/LingyuStudio/releases/tag/v0.2.1
 [0.2.0]: https://github.com/Haitang-Hub/LingyuStudio/releases/tag/v0.2.0
