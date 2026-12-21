@@ -102,6 +102,15 @@ export const FIELD_LABELS: Record<string, string> = {
   interestRate: '约定利率',
   interestStart: '利息起算日',
   afterInterestStart: '后续利息起算日',
+  uscc: '统一社会信用代码',
+  operator: '经营者',
+  legalRep: '法定代表人',
+  interestMethod: '利息计算方式',
+  evidence: '证据清单',
+  relationship: '原告与被告关系',
+  statement: '事实和理由',
+  claimBasis: '诉讼请求和依据',
+  timeNode: '时间节点',
 }
 
 /** 人员字段在界面与导出表里的稳定顺序；未列出的字段按字段名排后面 */
@@ -120,7 +129,7 @@ const DOC_TITLES = [
 const PARTY_HEAD = /^(原告|被告|第三人|上诉人|被上诉人|申请人|被申请人|申请执行人|被执行人|委托诉讼代理人|法定代理人|法定代表人|法人|辩护人|担保人|保证人|贷款人|借款人|出卖人|买受人|出租人|承租人|债权人|债务人)([一二三四五六七八九十\d]*)\s*[:：]/
 
 /** 要素式表格里的角色行（独占一行，不带冒号） */
-const ROLE_HEADER = /^(原告|被告|第三人|上诉人|被上诉人|申请人|被申请人|申请执行人|被执行人|委托诉讼代理人|法定代理人|法定代表人|法人|主要负责人|负责人|辩护人|证人|鉴定人|担保人|保证人|贷款人|借款人|出卖人|买受人|出租人|承租人|债权人|债务人)(?:[（(]([^）)]{1,12})[）)])?$/
+const ROLE_HEADER = /^(原告|被告|第三人|上诉人|被上诉人|申请人|被申请人|申请执行人|被执行人|委托诉讼代理人|法定代理人|法定代表人|法人|经营者|主要负责人|负责人|辩护人|证人|鉴定人|担保人|保证人|贷款人|借款人|出卖人|买受人|出租人|承租人|债权人|债务人)(?:[（(]([^）)]{1,12})[）)])?$/
 
 /** 辅助参与人：送达地址不应归到他们名下 */
 const AUX_ROLES = new Set(['委托诉讼代理人', '法定代理人', '法定代表人', '主要负责人', '负责人', '辩护人', '证人', '鉴定人'])
@@ -217,12 +226,14 @@ function parseParty(line: string): RawRecord | null {
 function parseDelivery(line: string): RawRecord | null {
   const c = line.replace(/\s/g, '')
   if (!/送达地址/.test(c) || !/收件人/.test(c)) return null
-  const recipient = grab(c, /收件人\s*[:：]\s*([\u4e00-\u9fa5·]{2,20})/)
+  // 表格单元格里的软换行会被拍平成一行：「收件人：广亮电话：139…」；
+  // 收件人必须在下一个字段标签处截断，否则会把「电话」吞进姓名。
+  const recipient = grab(c, /收件人\s*[:：]\s*([\u4e00-\u9fa5·]{2,20}?)(?=联系电话[:：]|电话[:：]|$)/)
   if (!recipient) return null
   const head = PARTY_HEAD.exec(c)
   // 收件人即当事人本人时，用姓名参与合并；否则该送达记录会另成一条「未命名」
   const fields: Record<string, string> = { recipient, name: recipient }
-  const address = grab(c, /送达地址\s*[:：]\s*([^，,；;]{4,120}?)(?=[，,]收件人|[。；;]|$)/)
+  const address = grab(c, /(?:^|[^收])地址\s*[:：]\s*(.{4,120}?)(?=收件人\s*[:：]|$)/)
   if (address) fields.deliveryAddress = stripLabel(address)
   const phone = grab(c, /(?:联系电话|电话)\s*[:：]?\s*(1[3-9]\d{9})/)
   if (phone) fields.deliveryPhone = phone
@@ -258,6 +269,8 @@ function fieldFromLine(raw: string, inDelivery: boolean): Record<string, string>
   if ((m = /(?:^|[^作])单位\s*[:：]\s*([\u4e00-\u9fa5]{2,30}?)(?=职务[:：]|$)/.exec(c))) out.employer = cleanValue(m[1])
   if ((m = /(?:证件类型|证据类型|身份证件类型)\s*[:：]\s*([\u4e00-\u9fa5]{2,12})/.exec(c))) out.idType = m[1]
   if ((m = /(?:公民身份证号码|身份证号(?:码)?|证件号码)\s*[:：]?\s*([0-9A-Za-z]{15,20})/.exec(c))) out.id = m[1]
+  // 统一社会信用代码需保留 (1-1) 分支标识，且不能落到身份证字段里
+  if ((m = /(?:统一社会信用代码|信用代码)\s*[:：]?\s*([0-9A-Za-z]{15,20}(?:[（(][0-9-]{1,6}[）)])?)/.exec(c))) out.uscc = m[1]
   if ((m = /(?:联系电话|手机号码?|电话)\s*[:：]?\s*(1[3-9]\d{9})/.exec(c))) {
     if (inDelivery) out.deliveryPhone = m[1]
     else out.phone = m[1]
@@ -265,7 +278,7 @@ function fieldFromLine(raw: string, inDelivery: boolean): Record<string, string>
   if ((m = /^住所地(?:（户籍所在地）|\(户籍所在地\))?\s*[:：]?\s*(.+)$/.exec(c))) out.address = stripLabel(m[1])
   if ((m = /^经常居住地\s*[:：]?\s*(.+)$/.exec(c))) out.residence = stripLabel(m[1])
   if (inDelivery && (m = /^地址\s*[:：]\s*(.+)$/.exec(c))) out.deliveryAddress = stripLabel(m[1])
-  if (inDelivery && (m = /收件人\s*[:：]\s*([\u4e00-\u9fa5·]{2,20})/.exec(c))) out.recipient = m[1]
+  if (inDelivery && (m = /收件人\s*[:：]\s*([\u4e00-\u9fa5·]{2,20}?)(?=联系电话[:：]|电话[:：]|$)/.exec(c))) out.recipient = m[1]
 
   return out
 }
@@ -355,6 +368,10 @@ const FACT_RULES: FactRule[] = [
   { key: 'legalFee', re: /(?:法律咨询及诉讼指导费用|法律咨询服务费)\s*([\d,，]+(?:\.\d+)?)\s*元/g },
   { key: 'interestRate', re: /利率[^\d\n]{0,10}(\d+(?:\.\d+)?)\s*%\s*\/\s*年/g, clean: (s) => `${s}%/年` },
   { key: 'interestRate', re: /月利率\s*(\d+(?:\.\d+)?)\s*%/g, clean: (s) => `月利率${s}%` },
+  // 企业主体字段：法人/经营者/信用代码，起诉状里常与当事人信息同表出现
+  { key: 'uscc', re: /(?:统一社会信用代码|信用代码)\s*[:：]?\s*([0-9A-Za-z]{15,20}(?:[（(][0-9-]{1,6}[）)])?)/g },
+  { key: 'legalRep', re: /法定代表人\s*[:：]\s*([\u4e00-\u9fa5·]{2,20})/g },
+  { key: 'operator', re: /经营者\s*[:：]\s*([\u4e00-\u9fa5·]{2,20})/g },
 ]
 
 /** 文中最常见的「XX市」两字前缀，作为法院名匹配的锚点 */
@@ -380,6 +397,50 @@ function parseInterestStart(line: string): Array<{ key: string; value: string }>
     if (key) out.push({ key, value: m[1] })
   }
   return out
+}
+
+/** 起诉状长文本章节：诉讼请求和依据 / 事实和理由 / 证据清单 */
+type NarrativeSection = 'claimBasis' | 'statement' | 'evidence'
+
+/** 章节标题识别；「证据清单」常作为「事实和理由」的末节出现 */
+function narrativeSectionOf(c: string): { key: NarrativeSection | null; stop?: boolean } {
+  if (/^诉讼请求和依据/.test(c)) return { key: 'claimBasis' }
+  if (/^事实(?:和|与)理由/.test(c)) return { key: 'statement' }
+  if (/(?:^|\d+[.、]\s*)证据清单/.test(c)) return { key: 'evidence' }
+  if (/^约定管辖和诉讼保全/.test(c)) return { key: null, stop: true }
+  return { key: null }
+}
+
+/** 过滤勾选框、填空标题与说明文字，只留有实质内容的正文行 */
+function isNarrativeLine(c: string): boolean {
+  if (!c) return false
+  if (/^(?:是|否|有|无)\s*[☑□(]/.test(c)) return false
+  if (/^（[^）]*(?:填写|选择|另附页)[^）]*）$/.test(c)) return false
+  if (/^[\u4e00-\u9fa5]{2,10}\s*[:：]\s*$/.test(c)) return false
+  return true
+}
+
+function interestMethodFrom(texts: string[]): string {
+  const all = texts.join('；')
+  const direct = /计算方式\s*[:：]\s*([^；;]{6,240})/.exec(all)
+  if (direct) return cleanValue(direct[1])
+  const loose = /((?:自借款之日起|自\d{4}年\d{1,2}月\d{1,2}日之后)[^；;]{6,240}?计算(?:至[^；;]{2,20})?)/.exec(all)
+  return loose ? cleanValue(loose[1]) : ''
+}
+
+function timeNodeFrom(fullText: string): string {
+  return grab(fullText, /(?:逾期时间|迟延时间|催促情况)\s*[:：]\s*(\d{4}年\d{1,2}月\d{1,2}日)/)
+}
+
+const RELATION_BY_CASE_TYPE: Record<string, string> = {
+  民间借贷纠纷: '借贷关系',
+  买卖合同纠纷: '买卖合同关系',
+  买卖合同纠纷案: '买卖合同关系',
+}
+
+function relationFrom(caseType: string): string {
+  return RELATION_BY_CASE_TYPE[caseType]
+    || (/纠纷$/.test(caseType) ? caseType.replace(/纠纷$/, '关系') : '')
 }
 
 function addValue(map: Map<string, FieldValue[]>, key: string, value: string, where: string): void {
@@ -576,7 +637,14 @@ function logicalLines(text: string): NumberedLine[] {
 
 /** 从一份文档文本提取，source 用于标注出现位置 */
 export function extractUserInfo(text: string, source: string): ExtractResult {
-  const numbered = logicalLines(text)
+  // 要素式起诉状的表格字段本来就是一行一项，沿用 PDF 的续行合并会把
+  // 几十个字段粘成一大块，既污染长文本章节又漏掉「证据清单」等小节。
+  const rawLines = String(text || '').replace(/\r/g, '').split('\n')
+  const elementStyle = /当事人信息/.test(text)
+    || rawLines.some((l) => ROLE_HEADER.test(l.replace(/\s/g, '')))
+  const numbered = elementStyle
+    ? rawLines.map((text, i) => ({ text, no: i + 1 }))
+    : logicalLines(text)
   const lines = numbered.map((l) => l.text)
   const records: RawRecord[] = []
   const factMap = new Map<string, FieldValue[]>()
@@ -588,10 +656,23 @@ export function extractUserInfo(text: string, source: string): ExtractResult {
       : r)
   const whereAt = (i: number) => `${source} · ${sectionAt(lines, i)} · 第${numbered[i]?.no ?? i + 1}段`
 
+  let section: NarrativeSection | '' = ''
+  const narrativeTexts: string[] = []
   lines.forEach((line, i) => {
     const where = whereAt(i)
     const c = line.replace(/\s/g, '')
     if (!c) return
+    const sec = narrativeSectionOf(c)
+    if (sec.stop) { section = ''; return }
+    if (sec.key) { section = sec.key; return }
+    if (section) {
+      // 证据清单要保留「1.《借条》」的原有编号，其余章节去掉小节序号
+      const body = section === 'evidence' ? c : c.replace(/^\d+[.、]\s*/, '')
+      if (isNarrativeLine(body)) {
+        addValue(factMap, section, body, where)
+        narrativeTexts.push(body)
+      }
+    }
     const add = (r: RawRecord | null) => { if (r) records.push({ ...r, where }) }
     add(parseDelivery(line))
     add(parseParty(line))
@@ -629,10 +710,25 @@ export function extractUserInfo(text: string, source: string): ExtractResult {
 
   records.push(...parseElementStyle(lines, whereAt))
 
+  // 长文本章节派生：利息计算方式、时间节点、当事人关系
+  if (narrativeTexts.length) {
+    const method = interestMethodFrom(narrativeTexts)
+    if (method) addValue(factMap, 'interestMethod', method, whereAt(0))
+    const node = timeNodeFrom(text)
+    if (node) addValue(factMap, 'timeNode', node, whereAt(0))
+  }
+  const caseType = factMap.get('caseType')?.[0]?.value || ''
+  if (caseType) {
+    const relation = relationFrom(caseType)
+    if (relation) addValue(factMap, 'relationship', relation, whereAt(0))
+  }
+
   const ORDER = [
     'caseNo', 'caseType', 'org', 'court', 'mediator', 'recorder',
     'principal', 'contractTotal', 'claimAmount', 'lawyerFee', 'legalFee',
     'interestRate', 'interestStart', 'afterInterestStart',
+    'uscc', 'legalRep', 'operator',
+    'timeNode', 'interestMethod', 'relationship', 'statement', 'claimBasis', 'evidence',
   ]
   const facts: CaseFact[] = ORDER.filter((k) => factMap.has(k)).map((key) => ({
     key, label: FIELD_LABELS[key] || key, values: factMap.get(key)!,
@@ -730,7 +826,7 @@ export interface ExportDoc {
   result: ExtractResult
 }
 
-export type UserExportFormat = 'csv' | 'txt'
+export type UserExportFormat = 'csv' | 'txt' | 'template'
 
 interface ExportSection {
   name: string
@@ -794,9 +890,11 @@ function buildSections(docs: ExportDoc[]): ExportSection[] {
   return sections
 }
 
-/** CSV 是单表头筛查表；TXT 仍按文档分段展示，便于人工阅读 */
-export function buildUserInfoExport(docs: ExportDoc[], format: UserExportFormat): string {
-  return format === 'csv' ? buildExportCsv(docs) : buildExportTxt(buildSections(docs))
+/** CSV 是单表头筛查表；TXT 按文档分段展示；template 是案件管线的扁平模板 */
+export function buildUserInfoExport(docs: ExportDoc[], format: UserExportFormat, fill?: Partial<TemplateFill>): string {
+  if (format === 'csv') return buildExportCsv(docs)
+  if (format === 'template') return buildProfileTemplate(docs, fill)
+  return buildExportTxt(buildSections(docs))
 }
 
 /** 单表头：来源文档 + 全部案件要素列 + 全部人员字段列；每位人员一行，案件要素随文档重复填充 */
@@ -859,6 +957,181 @@ function buildExportTxt(sections: ExportSection[]): string {
     return lines.join('\r\n')
   })
   return '\uFEFF' + blocks.join(`\r\n${separator}\r\n\r\n`) + '\r\n'
+}
+
+/* ---------------- 案件管线模板：扁平「字段：值」格式 ---------------- */
+
+/** 模板里可手动填写的字段；saved 组持久化，input 组每次导出重新填 */
+export interface TemplateFill {
+  org1: string
+  org2: string
+  org3: string
+  org4: string
+  caseNo: string
+  year: string
+  location: string
+  mediator: string
+  recorder: string
+  agreement: string
+  executeTime: string
+  installments: string
+  first: string
+  last: string
+  perInstallment: string
+  payDay: string
+  repayTerm: string
+  firstTime: string
+  lastTime: string
+  mediationFee: string
+}
+
+export interface TemplateFieldDef {
+  key: keyof TemplateFill
+  label: string
+  hint: string
+  /** true = 填入后保存为默认值；false = 每次导出重新输入 */
+  saved: boolean
+}
+
+/** 手动填入并保存的一组；调解员 / 记录员默认留空由用户填写 */
+export const TEMPLATE_SAVED_FIELDS: TemplateFieldDef[] = [
+  { key: 'org1', label: '机构1名称', hint: '例：XXX调解中心', saved: true },
+  { key: 'org2', label: '机构2名称', hint: '例：XXX法院诉调对接中心', saved: true },
+  { key: 'org3', label: '机构3名称', hint: '例：XXX法院', saved: true },
+  { key: 'org4', label: '机构4名称', hint: '例：X市XXX法院', saved: true },
+  { key: 'caseNo', label: '案号', hint: '例：(2026)调00000000号', saved: true },
+  { key: 'year', label: '年份', hint: '默认当前年份', saved: true },
+  { key: 'location', label: '地点', hint: '例：XXX调解室', saved: true },
+  { key: 'mediator', label: '调解员', hint: '填写调解员姓名', saved: true },
+  { key: 'recorder', label: '记录员', hint: '填写记录员姓名', saved: true },
+]
+
+/** 每次输入的一组：提示文案沿用目标模板里的填写说明 */
+export const TEMPLATE_INPUT_FIELDS: TemplateFieldDef[] = [
+  { key: 'agreement', label: '达成意见', hint: '由 AI 分析后给出', saved: false },
+  { key: 'executeTime', label: '执行时间', hint: '本月或者下个月', saved: false },
+  { key: 'installments', label: '分期', hint: '多少期及首期/尾期，例：2300元分16期，每月2000元，最后尾期1224元', saved: false },
+  { key: 'first', label: '首期', hint: '0 表示去掉首期/尾期后的平均值，与每期还款一致', saved: false },
+  { key: 'last', label: '尾期', hint: '例：1224', saved: false },
+  { key: 'perInstallment', label: '每期还款', hint: '例：2000', saved: false },
+  { key: 'payDay', label: '每月还款日', hint: '默认每月28日，一般要小于28', saved: false },
+  { key: 'repayTerm', label: '还款期限', hint: '例：2026年11月至2028年1月', saved: false },
+  { key: 'firstTime', label: '首期时间', hint: '例：2026年11月', saved: false },
+  { key: 'lastTime', label: '尾期时间', hint: '例：2028年2月', saved: false },
+  { key: 'mediationFee', label: '调解费', hint: '例：290', saved: false },
+]
+
+/** 初始默认值；年份与案号里的年份都取当前年份，用户改后按持久化的值保留 */
+export function defaultTemplateFill(): TemplateFill {
+  const year = String(new Date().getFullYear())
+  return {
+    org1: 'XXX调解中心',
+    org2: 'XXX法院诉调对接中心',
+    org3: 'XXX法院',
+    org4: 'X市XXX法院',
+    caseNo: `(${year})调00000000号`,
+    year,
+    location: 'XXX调解室',
+    mediator: '', recorder: '',
+    agreement: '', executeTime: '', installments: '', first: '', last: '',
+    perInstallment: '', payDay: '', repayTerm: '', firstTime: '', lastTime: '', mediationFee: '',
+  }
+}
+
+/** 模板里自然人 / 企业当事人的字段顺序 */
+const TEMPLATE_PERSON_FIELDS: Array<[label: string, key: string]> = [
+  ['姓名', 'name'], ['性别', 'sex'], ['民族', 'nation'], ['出生', 'birth'],
+  ['地址', 'address'], ['身份证', 'id'], ['手机号', 'phone'],
+  ['送达地址', 'deliveryAddress'], ['收件人', 'recipient'], ['送达电话', 'deliveryPhone'],
+  ['信用代码', 'uscc'],
+]
+
+/** 从抽取出的角色归到模板角色；一人多身份时取更具体的前者 */
+function templateRoleOf(roles: string[]): string {
+  const r = roles.join('/')
+  if (/原告|申请人/.test(r)) return '申请人'
+  if (/被告|被申请人/.test(r)) return '被申请人'
+  if (/经营者/.test(r)) return '经营者'
+  if (/法定代表人|法人/.test(r)) return '法人'
+  if (/委托诉讼代理人|代理人|律师/.test(r)) return '代理人'
+  if (/担保人|保证人/.test(r)) return '担保人'
+  return ''
+}
+
+function firstFactValue(result: ExtractResult, key: string): string {
+  return result.facts.find((f) => f.key === key)?.values.find((v) => v.value)?.value || ''
+}
+
+function firstPersonValue(p: ExtractedPerson, key: string): string {
+  if (key === 'name') return p.name || ''
+  const v = p.fields[key]?.[0]?.value || ''
+  return key === 'nation' && v === '汉' ? '汉族' : v
+}
+
+/** 长文本章节的首条常是小标题（「本金」「合同的签订情况」），取内容最完整的几条 */
+function narrativeFactValue(result: ExtractResult, key: string, limit = 2): string {
+  const values = result.facts.find((f) => f.key === key)?.values.map((v) => v.value).filter(Boolean) ?? []
+  return [...values].sort((a, b) => b.length - a.length).slice(0, limit).join('；')
+}
+
+/**
+ * 输出案件管线使用的扁平模板，字段名与《用户信息提取.txt》一致。
+ * 起诉状里没有的调解阶段字段由界面填写后传入 fill；未提供时留空，不臆造内容。
+ */
+export function buildProfileTemplate(docs: ExportDoc[], fill?: Partial<TemplateFill>): string {
+  const result = docs.length === 1 ? docs[0].result : mergeResults(docs.map((d) => d.result))
+  const lines: string[] = []
+  const put = (label: string, value: string) => { lines.push(`${label}：${value}`) }
+  /** 界面填值优先，未填的字段回退到文书抽取结果 */
+  const filled = (key: keyof TemplateFill, fallback = ''): string =>
+    fill && fill[key] !== undefined && fill[key] !== null ? String(fill[key]) : fallback
+
+  put('机构1名称', filled('org1', firstFactValue(result, 'org')))
+  const caseNo = filled('caseNo', firstFactValue(result, 'caseNo'))
+  put('案号', caseNo)
+  put('案由', firstFactValue(result, 'caseType'))
+  put('年份', filled('year') || (caseNo.match(/[（(](\d{4})[）)]/) || [])[1] || String(new Date().getFullYear()))
+  put('地点', filled('location'))
+  put('调解员', filled('mediator', firstFactValue(result, 'mediator')))
+  put('记录员', filled('recorder', firstFactValue(result, 'recorder')))
+
+  const groups = new Map<string, ExtractedPerson[]>()
+  for (const p of result.persons) {
+    const role = templateRoleOf(p.roles)
+    if (!role) continue
+    const list = groups.get(role) ?? []
+    list.push(p)
+    groups.set(role, list)
+  }
+  const emit = (role: string, fields: Array<[string, string]>) => {
+    const list = groups.get(role) ?? []
+    list.forEach((p, i) => {
+      for (const [label, key] of fields) {
+        const v = firstPersonValue(p, key)
+        if (v) put(`${role}${i + 1}${label}`, v)
+      }
+    })
+  }
+  emit('申请人', TEMPLATE_PERSON_FIELDS)
+  emit('经营者', [['姓名', 'name']])
+  emit('法人', [['姓名', 'name']])
+  emit('代理人', [['姓名', 'name'], ['单位', 'employer']])
+  emit('被申请人', TEMPLATE_PERSON_FIELDS)
+
+  put('机构2名称', filled('org2'))
+  put('机构3名称', filled('org3'))
+  put('机构4名称', filled('org4'))
+  lines.push('【其他内容】')
+  put('标的总额', firstFactValue(result, 'claimAmount'))
+  put('时间节点', firstFactValue(result, 'timeNode'))
+  put('利息计算方式', firstFactValue(result, 'interestMethod'))
+  put('证据清单', narrativeFactValue(result, 'evidence', 5))
+  put('原告与被告关系', firstFactValue(result, 'relationship'))
+  put('事实和理由', narrativeFactValue(result, 'statement'))
+  put('诉讼请求和依据', narrativeFactValue(result, 'claimBasis'))
+  // 协议条款每次导出重新输入；顺序与模板字段定义保持一致
+  for (const f of TEMPLATE_INPUT_FIELDS) put(f.label, filled(f.key))
+  return '\uFEFF' + lines.join('\r\n') + '\r\n'
 }
 
 /* ---------------- 人员信息批量替换 ---------------- */

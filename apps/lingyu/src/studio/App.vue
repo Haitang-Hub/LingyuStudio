@@ -75,7 +75,7 @@ const RELEASE_NOTES_V010 = [
   '· 开机自启只唤起胶囊，工作室默认隐藏；双击程序或点托盘图标再打开工作室',
   '',
   '【脱敏与还原】',
-  '· 15 类检测项：手机号、身份证、银行卡、邮箱、姓名、住址、护照、车牌、案号、执业证号、机构、固话、籍贯、统一社会信用代码、社交账号（默认关闭）；性别、年龄、生日、民族依法不屏蔽',
+  '· 15 类检测项：手机号、身份证、银行卡、邮箱、姓名、地址、护照、车牌、案号、执业证号、机构、固话、籍贯、统一社会信用代码、社交账号（默认关闭）；性别、年龄、生日、民族依法不屏蔽',
   '· 三种屏蔽方式：labeled 保留残片可还原、generic 版式影响小可还原、plain 不可还原',
   '· 45+ 文本格式与 docx / xlsx / pptx；PDF / 图片经 OCR 定位后不可逆涂黑',
   '· vault.bin 由 Windows DPAPI 按用户加密，映射库是还原的唯一钥匙',
@@ -134,6 +134,22 @@ const RELEASE_NOTES_V022 = [
   '',
   `完整记录：${REPO_URL}/releases/tag/v0.2.2`,
 ].join('\n')
+const RELEASE_NOTES_V024 = [
+  '灵屿工作室 v0.2.4 —— 脱敏引擎修复《解码.docx》实测发现的 8 类问题，新增回归测试；用户信息导出新增「导出要素模板」。',
+  '',
+  '【脱敏修复】',
+  '· 修复字段标签误判、异常格式手机号漏屏、角色姓名漏屏、姓名整值截断、机构名吞字、模板案号漏屏、信用代码分支未保留、「驻」前缀误吞',
+  '· 新增正文完整性闸口，脱敏后校验正文结构不被破坏；配套 mask-core 回归测试覆盖上述缺陷',
+  '',
+  '【导出要素模板】',
+  '· 用户信息提取页新增「导出要素模板」：扁平「字段：值」格式，区分自然人 / 企业当事人，支持手动填写组与保存组',
+  '· 检测项文案统一：「家庭住址 / 住址」改为「通讯地址 / 地址」',
+  '',
+  '【关于页】',
+  '· 版本记录改为垂直时间线，按版本分区展示摘要与条目，最新版高亮',
+  '',
+  `完整记录：${REPO_URL}/releases/tag/v0.2.4`,
+].join('\n')
 const RELEASE_NOTES_V023 = [
   '灵屿工作室 v0.2.3 —— 用户信息导出重构为 CSV / TXT 两种格式，OCR 屏蔽与还原合并为切换按钮。',
   '',
@@ -147,6 +163,13 @@ const RELEASE_NOTES_V023 = [
   `完整记录：${REPO_URL}/releases/tag/v0.2.3`,
 ].join('\n')
 const FALLBACK_RELEASES: ReleaseItem[] = [
+  {
+    tag_name: 'v0.2.4',
+    name: '灵屿工作室 v0.2.4',
+    body: RELEASE_NOTES_V024,
+    published_at: '2026-12-22T00:45:00Z',
+    html_url: 'https://github.com/Haitang-Hub/LingyuStudio/releases/tag/v0.2.4',
+  },
   {
     tag_name: 'v0.2.3',
     name: '灵屿工作室 v0.2.3',
@@ -200,7 +223,7 @@ async function loadAppVersion() {
   try {
     appVersion.value = await getVersion()
   } catch {
-    appVersion.value = '0.2.3'
+    appVersion.value = '0.2.4'
   }
 }
 
@@ -297,6 +320,37 @@ async function loadReleaseHistory() {
     } catch { /* 依次尝试下一个镜像；全部失败则保留内置版本记录 */ }
   }
 }
+
+/** 把发布说明纯文本解析成时间线用的结构化内容 */
+interface ReleaseSection { title: string; items: string[] }
+interface ParsedReleaseBody { summary: string; sections: ReleaseSection[]; loose: string[]; link: string }
+function parseReleaseBody(body: string | null): ParsedReleaseBody {
+  const lines = String(body || '').replace(/\r\n/g, '\n').split('\n')
+  const result: ParsedReleaseBody = { summary: '', sections: [], loose: [], link: '' }
+  let current: ReleaseSection | null = null
+  for (const raw of lines) {
+    const line = raw.trim()
+    if (!line) continue
+    const linkMatch = line.match(/完整记录[：:]\s*(https?:\/\/\S+)/)
+    if (linkMatch) { result.link = linkMatch[1].replace(/[),，。]+$/, ''); continue }
+    const secMatch = line.match(/^【(.+?)】$/) || line.match(/^#{1,4}\s+(.+)$/)
+    if (secMatch) { current = { title: secMatch[1], items: [] }; result.sections.push(current); continue }
+    const itemMatch = line.match(/^[·•\-*]\s+(.+)$/)
+    if (itemMatch) { (current ? current.items : result.loose).push(itemMatch[1]); continue }
+    if (!result.summary) {
+      const dash = line.indexOf('——')
+      result.summary = dash >= 0 ? line.slice(dash + 2).trim() : line
+      continue
+    }
+    result.loose.push(line)
+  }
+  return result
+}
+const timelineReleases = computed(() =>
+  [...releaseHistory.value]
+    .sort((a, b) => String(b.published_at || '').localeCompare(String(a.published_at || '')))
+    .map((rel, i) => ({ ...rel, parsed: parseReleaseBody(rel.body), isLatest: i === 0 })),
+)
 
 const updateButtonLabel = computed(() => {
   if (updateState.value === 'checking') return '检查中…'
@@ -409,7 +463,7 @@ const downloadFormats = computed(() => {
 
 const DETECT_ITEMS: Array<[string, string]> = [
   ['phone', '手机号'], ['idCard', '身份证号'], ['bank', '银行卡号'],
-  ['email', '电子邮箱'], ['name', '中文姓名'], ['address', '家庭住址'],
+  ['email', '电子邮箱'], ['name', '中文姓名'], ['address', '通讯地址'],
   ['passport', '护照号'], ['plate', '车牌号'],
   ['caseNo', '案号'], ['license', '执业证号'], ['org', '机构名称'],
   ['landline', '固定电话/传真'], ['im', '微信/QQ'],
@@ -2615,7 +2669,7 @@ function toggleUserExport() {
   userExportOpen.value = next
 }
 
-async function exportUserInfo(format: 'csv' | 'txt') {
+async function exportUserInfo(format: 'csv' | 'txt' | 'template') {
   userExportOpen.value = false
   await userInfoRef.value?.exportData(format)
 }
@@ -2748,6 +2802,9 @@ onMounted(() => {
               </button>
               <button :disabled="!userInfoRef?.getItemCount()" @click="exportUserInfo('txt')">
                 <span>导出 TXT</span><small>文本</small>
+              </button>
+              <button :disabled="!userInfoRef?.getItemCount()" @click="exportUserInfo('template')">
+                <span>导出要素模板</span><small>解码.txt</small>
               </button>
             </div>
           </div>
@@ -3404,13 +3461,28 @@ onMounted(() => {
                   <p>{{ releasesError ? '暂时无法获取版本记录（网络受限或尚未发布）' : '还没有已发布的版本记录' }}</p>
                   <span class="about-empty-hint">可点击右上角「查看全部」前往发布页</span>
                 </div>
-                <div v-else class="about-release-list">
-                  <article v-for="release in releaseHistory" :key="release.tag_name" class="about-release-item">
-                    <div class="about-release-meta">
-                      <strong>{{ release.name || release.tag_name }}</strong>
-                      <span>{{ release.published_at?.slice(0, 10) || '—' }}</span>
+                <div v-else class="about-timeline">
+                  <article v-for="(release, idx) in timelineReleases" :key="release.tag_name" class="tl-row" :class="{ 'tl-latest': idx === 0 }">
+                    <div class="tl-rail" aria-hidden="true">
+                      <span class="tl-dot"></span>
+                      <span v-if="idx < timelineReleases.length - 1" class="tl-line"></span>
                     </div>
-                    <p>{{ release.body || '本次发布未填写说明。' }}</p>
+                    <div class="tl-card">
+                      <div class="tl-head">
+                        <strong class="tl-version">{{ release.tag_name }}</strong>
+                        <span class="tl-date">{{ release.published_at?.slice(0, 10) || '—' }}</span>
+                        <span v-if="idx === 0" class="tl-badge">最新</span>
+                      </div>
+                      <p class="tl-summary">{{ release.parsed.summary || release.name || '版本更新' }}</p>
+                      <div v-for="(sec, si) in release.parsed.sections" :key="si" class="tl-group">
+                        <h4>{{ sec.title }}</h4>
+                        <ul>
+                          <li v-for="(it, ii) in sec.items" :key="ii">{{ it }}</li>
+                        </ul>
+                      </div>
+                      <p v-for="(lo, li) in release.parsed.loose" :key="'lo' + li" class="tl-loose">{{ lo }}</p>
+                      <button v-if="release.parsed.link" class="tl-link" @click="openExternal(release.parsed.link)">完整记录 →</button>
+                    </div>
                   </article>
                 </div>
               </div>

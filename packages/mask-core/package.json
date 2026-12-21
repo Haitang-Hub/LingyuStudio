@@ -1,12 +1,13 @@
 {
   "name": "@lingyu/mask-core",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "type": "module",
   "exports": {
     ".": "./src/index.ts"
   },
   "scripts": {
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test:regression": "node tests/regression.cjs"
   },
   "dependencies": {
     "@lingyu/shared": "workspace:*",

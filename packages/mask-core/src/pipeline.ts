@@ -10,11 +10,11 @@
 import { unzipSync, zipSync } from 'fflate'
 import {
   maskText, restoreText, countCodes, hasRestorableCode, maskEdits, restoreEdits, cleanEdits,
-  hasPlainMark,
+  hasPlainMark, applyEdits,
 } from './masker'
 import { detect } from './detector'
 import { collectEntities, createEntities, mergeEntities } from './entities'
-import { xmlBlockTexts, transformXmlText } from './xmltext'
+import { xmlBlockTexts, transformXmlText, collectBlocks } from './xmltext'
 import { maskXmlRanges, restoreXmlRanges, replaceXmlText, type TextEdit } from './selection'
 import { LEGACY_EXTS, isLegacyDoc, getConverted, converterHint } from './docconvert'
 import * as pdfproc from './pdfproc'
@@ -265,15 +265,38 @@ export function residualCheck(maskedText: string, toggles: any, knownNames?: any
 function maskXmlText(xml: string, vault: any, toggles: any, knownEntities: any, knownNameHashes: any, maskStyle: any) {
   const counts: Record<string, number> = {}
   const textEdits: TextEdit[] = []
+  const expectedBlocks: string[] = []
+  const originalBlocks = collectBlocks(xml)
   const r = transformXmlText(xml, (blockText: string, boundaries: any) => {
     const { edits, items, counts: bc } = maskEdits(blockText, vault, {
       toggles, knownEntities, knownNameHashes, boundaries, maskStyle,
     })
+    expectedBlocks.push(applyEdits(blockText, edits))
     for (const e of edits) textEdits.push({ from: blockText.slice(e.start, e.end), to: e.replacement })
     for (const t of Object.keys(bc || {})) (counts as any)[t] = ((counts as any)[t] || 0) + (bc as any)[t]
     return { edits, count: items.length }
   })
-  return { xml: r.xml, count: r.count, counts, edits: textEdits }
+  // 正文完整性：XML 节点映射回读后，每个逻辑块必须与编辑预期逐字一致。
+  // 只验证「非敏感正文没有被吞掉」，不参与敏感信息判定。
+  // 用原始块掩码筛选实际块，避免「整块被遮后变空」导致索引错位。
+  const actualBlocks = collectBlocks(r.xml)
+    .map((b) => b.text)
+    .filter((_, i) => Boolean(originalBlocks[i] && originalBlocks[i].text))
+  let integrity: any = null
+  for (let i = 0; i < expectedBlocks.length; i++) {
+    if (actualBlocks[i] === expectedBlocks[i]) continue
+    const a = expectedBlocks[i]
+    const b = actualBlocks[i] || ''
+    let at = 0
+    while (at < a.length && at < b.length && a[at] === b[at]) at++
+    integrity = {
+      code: 'text-integrity', block: i, index: at,
+      expected: a.slice(Math.max(0, at - 20), at + 40),
+      actual: b.slice(Math.max(0, at - 20), at + 40),
+    }
+    break
+  }
+  return { xml: r.xml, count: r.count, counts, edits: textEdits, integrity }
 }
 
 function restoreXmlText(xml: string, vault: any) {
@@ -493,6 +516,7 @@ async function maskOffice(
     const counts: Record<string, number> = {}
     const textEdits: TextEdit[] = []
     let touched = false
+    let integrity: any = null
     const patched: Record<string, Uint8Array> = {}
     for (const p of parts) {
       if (isMetadataPart(p.name)) {
@@ -506,6 +530,7 @@ async function maskOffice(
       let xml = p.xml
       let c = 0
       const r = maskXmlText(xml, vault, toggles, knownEnt, knownHashes, opts.maskStyle)
+      if (r.integrity && !integrity) integrity = r.integrity
       c += r.count
       textEdits.push(...r.edits)
       for (const t of Object.keys(r.counts || {})) (counts as any)[t] = ((counts as any)[t] || 0) + (r.counts as any)[t]
@@ -527,7 +552,7 @@ async function maskOffice(
       const data = maskedZip[p.name]
       if (data) maskedParts.push(...xmlBlockTexts(textDec.decode(data)))
     }
-    const gate = await residualGate(maskedParts.join('\n'), toggles, { ...opts, removeArtifact: io.removeFile }, out)
+    const gate = await residualGate(maskedParts.join('\n'), toggles, { ...opts, removeArtifact: io.removeFile, integrity }, out)
     if (gate.ok === false) return { ...gate, ok: false, path: filePath }
     return { ok: true, path: filePath, maskedPath: out, count, counts, textEdits, ...(gate.warning ? gate : {}) }
   } catch (err: any) {

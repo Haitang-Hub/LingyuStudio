@@ -6,7 +6,7 @@
  * 性别、年龄、出生日期、民族不属于本检测器的屏蔽对象。
  */
 
-import { detectEntities } from './entities';
+import { detectEntities, validName, isFieldPhrase, isNonPersonNoun, ORG_SUFFIXES } from './entities';
 export { ORG_SUFFIXES, hashName, orgLevelOf, addressLevelOf } from './entities';
 
 const RE = {
@@ -45,6 +45,10 @@ const RE_BANK_KEYWORD = /(?:银行结算账户|交易卡号|银行卡号|银行�
 // 只覆盖 16–19 位且落在常见卡组织前缀，避免把模板号/流水号误当卡号。
 const BANK_CONTEXT_RE = /(?:银行卡|卡号|账号|账户|银行|交易|转账|转帐|支付|收款|付款|消费|刷卡|储蓄|借记|信用|网银|汇款|工资|流水)/;
 const BANK_BIN_RE = /^(?:62|60|4\d|5[1-5]|3[47]|35(?:2[89]|[3-8]))/;
+// 手机号关键词路径：字段里明确写了「手机号/电话」时，号码格式容许脏数据（12 位、
+// 分隔符等），不再依赖 11 位裸号正则。只捕获号码本身，标签不进屏蔽区间。
+const RE_PHONE_KEYWORD = /(?:手机号|手机号码|联系电话|送达电话|电话|手机)\s*(?:为|是)?\s*[:：]?\s*[“"‘'（(\[]?\s*(1[\d\-\s]{9,14})/g;
+const normalizePhone = (s) => String(s || '').replace(/[\s\-—－]/g, '');
 
 const ID_WEIGHTS = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2];
 const ID_CHECK = ['1', '0', 'X', '9', '8', '7', '6', '5', '4', '3', '2'];
@@ -136,7 +140,10 @@ function detectStrong(text, opts) {
     scanGrouped(RE_BANK_KEYWORD, 'bank', cleanBank);
     scanBankWeak(text, out);
   }
-  if (opts.phone !== false) scan(RE.phone, 'phone');
+  if (opts.phone !== false) {
+    scan(RE.phone, 'phone');
+    scanGrouped(RE_PHONE_KEYWORD, 'phone', normalizePhone);
+  }
   if (opts.email !== false) scan(RE.email, 'email');
   if (opts.passport !== false) scan(RE.passport, 'passport');
   if (opts.plate !== false) scan(RE.plate, 'plate');
@@ -165,6 +172,11 @@ function exclusionRanges(text) {
     let m;
     while ((m = re.exec(text)) !== null) out.push([m.index, m.index + m[0].length]);
   }
+  // 占位符里的类型文字（如〔手机号·ab12cd〕）不是正文，复检不得把「手机号」
+  // 再当成姓名；屏蔽稿必须与明文用同一套检测器，因此在这里统一排除。
+  TOKEN_LOOK_ALL.lastIndex = 0;
+  let tm;
+  while ((tm = TOKEN_LOOK_ALL.exec(text)) !== null) out.push([tm.index, tm.index + tm[0].length]);
   return out;
 }
 
@@ -268,7 +280,7 @@ function dedupe(items) {
 /** 检测项中文标签（与工作室「检测项」面板一致），供提示文案使用 */
 export const DETECT_LABELS: Record<string, string> = {
   phone: '手机号', idCard: '身份证号', bank: '银行卡号', email: '电子邮箱',
-  name: '中文姓名', address: '家庭住址', passport: '护照号', plate: '车牌号',
+  name: '中文姓名', address: '通讯地址', passport: '护照号', plate: '车牌号',
   caseNo: '案号', license: '执业证号', org: '机构名称',
   landline: '固定电话', im: '社交账号', native: '籍贯', uscc: '信用代码',
 };
@@ -287,6 +299,126 @@ export function disabledDetectLabels(toggles: Record<string, boolean> | undefine
     .map((k) => DETECT_LABELS[k]);
 }
 
+/* ---------------- 字段标签前置解析 ----------------
+ * 形如「申请人1手机号：138…」的字段行，左侧是结构标签、不是实体。
+ * 先把标签区间保护起来（绝不进检测器），再把右侧整值按标签类型作为强制项。
+ * 这样字段标签不会被误认成姓名，姓名/机构也不会只遮住前半截。
+ */
+type FieldType = 'phone' | 'idCard' | 'uscc' | 'address' | 'caseNo' | 'name' | 'org' | 'none';
+
+// Word 段落内的换行是 <w:br/>，不会进入文本节点；同一逻辑块里多个字段会
+// 直接首尾相接。因此字段定位不能依赖 ^...$，要按「已知标签 + 冒号」扫描。
+// 长标签排前面，避免「地址」先于「送达地址」截断。
+const FIELD_KEY_SUFFIXES = [
+  '统一社会信用代码', '公民身份号码', '身份证号码', '手机号码', '联系电话', '送达电话',
+  '诉讼请求和依据', '利息计算方式', '事实和理由', '每月还款日', '首期时间', '尾期时间',
+  '时间节点', '标的总额', '调解组织', '机构名称', '单位名称', '送达地址', '通讯地址',
+  '家庭地址', '身份证号', '证件号码', '出生日期', '还款期限', '每期还款', '证据清单',
+  '达成意见', '执行时间', '首期', '尾期', '分期', '调解费', '年龄', '性别', '民族',
+  '案由', '地点', '金额', '标的额', '手机号', '手机', '电话', '证件号', '身份证',
+  '信用代码', '住所地', '住所', '住址', '地址', '案号', '调号', '收件人', '联系人',
+  '姓名', '记录员', '调解员', '审判员', '代理人', '负责人', '当事人', '被申请人',
+  '申请人', '机构', '单位', '组织', '公司', '出生', '生日',
+].sort((a, b) => b.length - a.length);
+const FIELD_OWNER_PREFIX = '(?:申请人|被申请人|经营者|法人|代理人|收件人|联系人|当事人|负责人|调解员|记录员|审判员|机构|单位)?\\d{0,2}';
+const FIELD_KEY_RE = new RegExp(FIELD_OWNER_PREFIX + '(?:' + FIELD_KEY_SUFFIXES.join('|') + ')[：:]', 'g');
+
+function fieldTypeOf(rawKey: string): FieldType | null {
+  const k = String(rawKey || '').replace(/[\s\d]/g, '');
+  if (!k) return null;
+  if (/(?:手机号|手机号码|联系电话|送达电话|电话|手机)$/.test(k)) return 'phone';
+  if (/(?:身份证号|身份证号码|公民身份号码|证件号码|证件号|身份证)$/.test(k)) return 'idCard';
+  if (/(?:统一社会信用代码|信用代码)$/.test(k)) return 'uscc';
+  if (/(?:送达地址|通讯地址|家庭地址|住址|地址|住所地|住所)$/.test(k)) return 'address';
+  if (/(?:案号|调号)$/.test(k)) return 'caseNo';
+  if (/(?:收件人|联系人|姓名|记录员|调解员|审判员|代理人|负责人|当事人|被申请人|申请人)$/.test(k)) return 'name';
+  if (/(?:机构名称|单位名称|调解组织|机构|单位|组织|公司)$/.test(k)) return 'org';
+  // 已知的非敏感结构标签：只保护标签本身，不遮字段值。
+  if (/(?:出生|生日|出生日期|年龄|性别|民族|案由|地点|时间节点|标的总额|标的额|金额|利息计算方式|证据清单|事实和理由|诉讼请求和依据|达成意见|执行时间|分期|首期|尾期|每期还款|每月还款日|还款期限|首期时间|尾期时间|调解费)$/.test(k)) return 'none';
+  return null;
+}
+
+const TOKEN_LOOK = /〔[\u4e00-\u9fa5]{1,6}·[0-9a-f]{6,12}〕|〔已屏蔽〕/;
+const TOKEN_LOOK_ALL = /〔[\u4e00-\u9fa5]{1,6}·[0-9a-f]{6,12}〕|〔已屏蔽〕/g;
+// 显式姓名/收件人字段：整值即人名，不再套用叙述句的虚词收尾守卫
+// （「李家和」的「和」会被通用姓名守卫误拒，导致只遮「李家」）。
+const FIELD_NAME_RE = /^[\u4e00-\u9fa5·]{2,6}$/;
+const FIELD_SPEECH_START_RE = /^(?:现在|当时|目前|请|是否|能否|可以|应当|应该|必须|需要|同意|如实|自愿|首先|其次|最后|上述|本案|双方|经本|要求|陈述|无异议|核对)/;
+
+/** 按字段标签校验整值；返回用于编码的规范值与用于定位的原始片段。 */
+function fieldValueOf(type: FieldType, rawValue: string): any {
+  const v = String(rawValue || '').trim().replace(/^[“"'‘']+|[”"'’']+$/g, '');
+  if (!v || TOKEN_LOOK.test(v) || v.length > 120) return false;
+  switch (type) {
+    case 'phone': {
+      const digits = normalizePhone(v);
+      return /^1\d{9,12}$/.test(digits) || /^0\d{2,3}\d{7,8}$/.test(digits)
+        ? { type: 'phone', value: digits, span: v } : false;
+    }
+    case 'idCard': {
+      const digits = v.replace(/\s/g, '').toUpperCase();
+      return /^\d{15}$|^\d{17}[\dX]$/.test(digits)
+        ? { type: 'idCard', value: digits, span: v } : false;
+    }
+    case 'uscc': {
+      const m = /([0-9A-Z]{18}(?:\([0-9-]+\))?)/.exec(v.toUpperCase());
+      // 只遮 18 位主体；「(1-1)」分支标识不是信用代码的一部分，保留原文。
+      return m ? { type: 'uscc', value: m[1].slice(0, 18), span: m[1].slice(0, 18) } : false;
+    }
+    case 'address':
+      return v.length >= 6 ? { type: 'address', value: v, span: v } : false;
+    case 'caseNo':
+      // 模板号（如「(2026)调00000000号」）也按案号屏蔽：文书里的字段值一律视为案件信息。
+      return /[（(\[【［〔﹝]\s*(?:19|20)\d{2}/.test(v)
+        ? { type: 'caseNo', value: v, span: v } : false;
+    case 'org':
+      return v.length >= 4 && ORG_SUFFIXES.some((s) => v.endsWith(s))
+        ? { type: 'org', value: v, span: v } : false;
+    case 'name':
+      // 企业名写进「姓名」字段时按机构处理，不再截成 2~3 字人名。
+      if (v.length >= 5 && ORG_SUFFIXES.some((s) => v.endsWith(s))) {
+        return { type: 'org', value: v, span: v };
+      }
+      // 显式姓名栏不再套用叙述句的「末字虚词」守卫：「李家和」必须整值识别。
+      return FIELD_NAME_RE.test(v) && v.length <= 8 && !isFieldPhrase(v)
+        ? { type: 'name', value: v, span: v } : false;
+    default:
+      return false;
+  }
+}
+
+/** 收集字段标签保护区间与强制项；值截止到下一个字段标签或块尾。 */
+export function fieldHits(text: string) {
+  const labelRanges: Array<[number, number]> = [];
+  const forced: any[] = [];
+  const marks: Array<{ keyStart: number; labelEnd: number; colonEnd: number }> = [];
+  FIELD_KEY_RE.lastIndex = 0;
+  let km: RegExpExecArray | null;
+  while ((km = FIELD_KEY_RE.exec(text)) !== null) {
+    const colonEnd = km.index + km[0].length;
+    marks.push({ keyStart: km.index, labelEnd: colonEnd - 1, colonEnd });
+  }
+  for (let i = 0; i < marks.length; i++) {
+    const cur = marks[i];
+    const key = text.slice(cur.keyStart, cur.labelEnd);
+    const type = fieldTypeOf(key);
+    if (!type) continue;
+    labelRanges.push([cur.keyStart, cur.labelEnd]);
+    if (type === 'none') continue;
+    // 值取到下一个已知字段标签之前。Word 的 <w:br/> 不进入文本节点，
+    // 所以同一段落里的「记录员：李飞申请人1姓名：黄子涛」也能正确切分。
+    const valueEnd = i + 1 < marks.length ? marks[i + 1].keyStart : text.length;
+    const raw = text.slice(cur.colonEnd, valueEnd);
+    const got = fieldValueOf(type, raw);
+    if (!got) continue;
+    const pos = raw.indexOf(got.span);
+    if (pos < 0) continue;
+    const start = cur.colonEnd + pos;
+    forced.push({ type: got.type, start, end: start + got.span.length, value: got.value });
+  }
+  return { labelRanges, forced };
+}
+
 /**
  * @param {string} text
  * @param {{toggles?:Record<string,boolean>, knownEntities?:{name:Set,org:Set,address:Set},
@@ -301,12 +433,17 @@ export function detect(text, options: any = {}) {
     landline: true, im: false, native: true, uscc: true,
     ...(options.toggles || {}),
   };
+  const { labelRanges, forced } = fieldHits(source);
+  const forcedSpans = forced.map((f) => [f.start, f.end] as [number, number]);
   const items = detectStrong(source, toggles);
   items.push(...detectEntities(source, { ...options, toggles }));
   const excluded = exclusionRanges(source);
   const filtered = items.filter((it) => !excluded.some(([a, b]) => it.start >= a && it.end <= b)
+    && !labelRanges.some(([a, b]) => it.start < b && it.end > a)
+    && !forcedSpans.some(([a, b]) => it.start < b && it.end > a)
     && !isDocumentNumber(source, it));
-  const deduped = extendCasePrefixes(source, dedupe(filtered));
+  const accepted = filtered.concat(forced.filter((f) => toggles[f.type] !== false));
+  const deduped = extendCasePrefixes(source, dedupe(accepted));
   const counts = {};
   for (const it of deduped) counts[it.type] = (counts[it.type] || 0) + 1;
   return { items: deduped, counts };

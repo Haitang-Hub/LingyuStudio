@@ -585,7 +585,7 @@ els.clearRestoreBtn.addEventListener('click', () => {
 
 const DETECT_ITEMS = [
   ['phone', '手机号'], ['idCard', '身份证号'], ['bank', '银行卡号'],
-  ['email', '电子邮箱'], ['name', '中文姓名'], ['address', '家庭住址'],
+  ['email', '电子邮箱'], ['name', '中文姓名'], ['address', '通讯地址'],
   ['passport', '护照号'], ['plate', '车牌号'],
   ['caseNo', '案号'], ['license', '执业证号'], ['org', '机构名称'],
   // 可选检测项：默认关闭（籍贯默认开启，见 store）

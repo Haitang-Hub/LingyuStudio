@@ -127,7 +127,7 @@ def build_masked_payload(case: dict, vault: LocalVault) -> tuple[dict, list[str]
             "birth": p["birth"],
             "nation": p["nation"],
             "phone": tok("手机号", p["phone"]),
-            "address": tok("住址", p["address"]),
+            "address": tok("地址", p["address"]),
             "id": tok("身份证", p["id"]),
         }
 
@@ -398,7 +398,7 @@ def main() -> None:
         f"{id_check(case['defendants'][0]['id'])}",
         f"手机号位数：原告 {len(case['plaintiff']['phone'])}，被告 {len(case['defendants'][0]['phone'])}",
         f"利率冲突：表格 {slots['claims']['rate_table'].strip()} / 叙述 {slots['claims']['rate_text']}（需人工确认）",
-        "脱敏边界：发送给模型的载荷未包含任何姓名、身份证号、手机号、住址原文",
+        "脱敏边界：发送给模型的载荷未包含任何姓名、身份证号、手机号、地址原文",
         f"生成文件：{docx_path}",
         f"生成文件：{xlsx_path}",
     ]

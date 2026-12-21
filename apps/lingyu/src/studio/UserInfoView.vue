@@ -15,8 +15,9 @@ import { collectDropped, foldersNotice, listNames, extOfName } from './dropFiles
 import {
   extractUserInfo, hasConflict, buildUserInfoExport,
   buildReplacementRows, placeholderFor, replacementPairs, applyTextReplacements,
+  defaultTemplateFill, TEMPLATE_SAVED_FIELDS, TEMPLATE_INPUT_FIELDS,
   type ExtractResult, type FieldValue, type ExtractedPerson, type CaseFact, type ReplacementRow,
-  type UserExportFormat,
+  type UserExportFormat, type TemplateFill,
 } from './userinfo/extract'
 
 const props = defineProps<{
@@ -658,12 +659,65 @@ async function reextract(): Promise<void> {
   await addSources(items)
 }
 
+/* ---- 要素模板填写：保存型字段持久化，协议条款每次输入 ---- */
+const TEMPLATE_STORE_KEY = 'lingyu-template-fill'
+const templateOpen = ref(false)
+const templateFill = ref<TemplateFill>(defaultTemplateFill())
+
+/** 打开面板：保存型取上次填入值（无则用默认值），输入型每次清空 */
+function openTemplateDialog(): void {
+  const base = defaultTemplateFill()
+  try {
+    const raw = localStorage.getItem(TEMPLATE_STORE_KEY)
+    if (raw) {
+      const saved = JSON.parse(raw) as Partial<TemplateFill>
+      for (const f of TEMPLATE_SAVED_FIELDS) {
+        const value = saved[f.key]
+        if (typeof value === 'string') base[f.key] = value
+      }
+    }
+  } catch { /* 本地存储不可用就用默认值 */ }
+  // 年份恒为当前年份，不受上次保存值影响
+  base.year = String(new Date().getFullYear())
+  templateFill.value = base
+  templateOpen.value = true
+}
+
+function closeTemplateDialog(): void { templateOpen.value = false }
+
+/** 保存型字段落盘；输入型不保存，下次打开仍为空 */
+function persistTemplateSaved(): void {
+  const saved: Record<string, string> = {}
+  for (const f of TEMPLATE_SAVED_FIELDS) saved[f.key] = templateFill.value[f.key]
+  try { localStorage.setItem(TEMPLATE_STORE_KEY, JSON.stringify(saved)) } catch { /* 容量不足忽略 */ }
+}
+
+/** 确认填写：先保存固定信息，再写出模板文件 */
+async function confirmTemplateExport(): Promise<void> {
+  const docs = sources.value.map((s) => ({ name: s.name, result: s.result }))
+  persistTemplateSaved()
+  const content = buildUserInfoExport(docs, 'template', templateFill.value)
+  const target = await save({
+    title: '保存解码模板', defaultPath: '解码.txt',
+    filters: [{ name: 'TXT 文本', extensions: ['txt'] }],
+  })
+  if (!target) return
+  try {
+    await writeBytes(target, new TextEncoder().encode(content))
+    templateOpen.value = false
+    message(`已导出解码模板：${docs.length} 份文档`)
+  } catch (e) {
+    message(`导出失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+  }
+}
+
 /** 导出全部文档；按文档分段，每段含案件要素和人员信息，不带出现位置等附加内容 */
 async function exportData(format: UserExportFormat): Promise<void> {
   const docs = sources.value.map((s) => ({ name: s.name, result: s.result }))
   const personCount = docs.reduce((n, d) => n + d.result.persons.length, 0)
   const factCount = docs.reduce((n, d) => n + d.result.facts.length, 0)
   if (!personCount && !factCount) { message('没有可导出的案件要素或人员信息', 'error'); return }
+  if (format === 'template') { openTemplateDialog(); return }
   const ext = format === 'csv' ? 'csv' : 'txt'
   const content = buildUserInfoExport(docs, format)
   const target = await save({
@@ -939,6 +993,43 @@ onBeforeUnmount(() => {
 
   <div v-if="busy" class="busy-mask"><span>{{ busy }}</span></div>
   <div v-if="notice" class="toast" :class="notice.kind">{{ notice.text }}</div>
+
+  <!-- 要素模板填写：固定信息可保存复用，协议条款每次填写 -->
+  <div v-if="templateOpen" class="tpl-mask" @click.self="closeTemplateDialog">
+    <div class="tpl-dialog">
+      <header class="tpl-head">
+        <div class="tpl-title">填写解码模板</div>
+        <button class="tpl-close" title="关闭" @click="closeTemplateDialog"><X :size="15" /></button>
+      </header>
+      <div class="tpl-body">
+        <section class="tpl-section">
+          <div class="tpl-sec-head"><strong>固定信息</strong><span>填入后保存，下次自动带出；年份恒为当前年份</span></div>
+          <div class="tpl-grid">
+            <label v-for="f in TEMPLATE_SAVED_FIELDS" :key="f.key" class="tpl-field">
+              <span class="tpl-label">{{ f.label }}</span>
+              <input v-model="templateFill[f.key]" class="tpl-input" :placeholder="f.hint" />
+              <small class="tpl-hint">{{ f.hint }}</small>
+            </label>
+          </div>
+        </section>
+        <section class="tpl-section">
+          <div class="tpl-sec-head"><strong>调解条款</strong><span>每次导出重新输入，输入框内提示内容 / 格式</span></div>
+          <div class="tpl-grid">
+            <label v-for="f in TEMPLATE_INPUT_FIELDS" :key="f.key" class="tpl-field" :class="{ wide: f.key === 'agreement' || f.key === 'installments' }">
+              <span class="tpl-label">{{ f.label }}</span>
+              <input v-model="templateFill[f.key]" class="tpl-input" :placeholder="f.hint" />
+              <small class="tpl-hint">{{ f.hint }}</small>
+            </label>
+          </div>
+        </section>
+      </div>
+      <footer class="tpl-foot">
+        <span class="tpl-note">固定信息会保存到本机；协议条款仅用于本次导出</span>
+        <button class="tpl-btn" @click="closeTemplateDialog">取消</button>
+        <button class="tpl-btn primary" @click="confirmTemplateExport">保存并导出解码.txt</button>
+      </footer>
+    </div>
+  </div>
 </div>
 </template>
 
@@ -1158,4 +1249,30 @@ onBeforeUnmount(() => {
 .busy-mask { position: absolute; inset: 0; display: grid; place-items: center; background: rgba(238, 241, 246, .6); z-index: 20; font-size: 12px; color: var(--accent); }
 .toast { position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); z-index: 30; max-width: 70%; padding: 8px 14px; border-radius: 8px; box-shadow: 0 6px 20px rgba(15,23,42,.16); font-size: 11px; background: var(--text); color: #fff; }
 .toast.error { background: var(--red); }
+/* 要素模板填写面板 */
+.tpl-mask { position: absolute; inset: 0; z-index: 40; display: grid; place-items: center; background: rgba(15, 23, 42, .34); backdrop-filter: blur(2px); }
+.tpl-dialog { width: min(720px, 92%); max-height: 88%; display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 20px 60px rgba(15,23,42,.25); overflow: hidden; }
+.tpl-head { flex: none; height: 44px; display: flex; align-items: center; justify-content: space-between; padding: 0 16px; border-bottom: 1px solid var(--border); }
+.tpl-title { font-size: 13px; font-weight: 600; color: var(--text); }
+.tpl-close { display: grid; place-items: center; width: 24px; height: 24px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); cursor: pointer; }
+.tpl-close:hover { background: var(--bg); color: var(--text); }
+.tpl-body { flex: 1; min-height: 0; overflow: auto; padding: 12px 16px; }
+.tpl-section + .tpl-section { margin-top: 16px; }
+.tpl-sec-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 8px; }
+.tpl-sec-head strong { font-size: 12px; color: var(--accent); }
+.tpl-sec-head span { font-size: 10px; color: var(--muted); }
+.tpl-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px; }
+.tpl-field { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.tpl-field.wide { grid-column: 1 / -1; }
+.tpl-label { font-size: 11px; color: var(--text); }
+.tpl-input { width: 100%; box-sizing: border-box; height: 30px; padding: 0 9px; font-size: 11px; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 6px; outline: none; }
+.tpl-input:focus { border-color: var(--accent); }
+.tpl-input::placeholder { color: var(--muted); opacity: .75; }
+.tpl-hint { font-size: 10px; color: var(--muted); line-height: 1.4; }
+.tpl-foot { flex: none; display: flex; align-items: center; gap: 8px; padding: 10px 16px; border-top: 1px solid var(--border); }
+.tpl-note { flex: 1; font-size: 10px; color: var(--muted); }
+.tpl-btn { height: 30px; padding: 0 14px; font-size: 11px; color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: 6px; cursor: pointer; }
+.tpl-btn:hover { background: var(--bg); }
+.tpl-btn.primary { color: #fff; background: var(--accent); border-color: var(--accent); }
+.tpl-btn.primary:hover { filter: brightness(1.06); }
 </style>

@@ -14,7 +14,7 @@
  * 可读性约定：
  *  - 编码括号内嵌「类型·」标签（〔姓名·ab12cd〕），脱敏产物一眼可读；
  *    还原时标签随编码一并剥除。
- *  - 跨排版 run 的实体也按完整屏蔽形态输出（「某省……室〔住址·编码〕」），
+ *  - 跨排版 run 的实体也按完整屏蔽形态输出（「某省……室〔地址·编码〕」），
  *    屏蔽值落在首节点、其余节点清空；vault 记录原文分段长度，还原时逐段回填。
  *
  * 屏蔽形态（统一按类型区分）：
@@ -39,7 +39,7 @@ export const CODE_RE = /〔([\u4e00-\u9fa5]{1,6})·([0-9a-f]{6,12})〕/g;
 /** 编码括号内的类型标签：脱敏产物「张*〔姓名·ab12cd〕」一眼可知原内容类型 */
 export const CODE_LABEL = {
   phone: '手机号', idCard: '身份证', bank: '卡号', email: '邮箱', name: '姓名',
-  address: '住址', passport: '护照', plate: '车牌', caseNo: '案号', license: '证号',
+  address: '地址', passport: '护照', plate: '车牌', caseNo: '案号', license: '证号',
   org: '机构', landline: '电话', im: '账号', hkmt: '证件', uscc: '信用代码', meta: '元数据',
   native: '籍贯',
   /** 伪类型：工作室「查找屏蔽」里未识别出实体的任意选中文本 */
@@ -47,7 +47,7 @@ export const CODE_LABEL = {
 };
 
 /**
- * 屏蔽方式（设置项 maskStyle）：三者括号里一律写具体类型标签（姓名 / 机构 / 住址 / 籍贯…），
+ * 屏蔽方式（设置项 maskStyle）：三者括号里一律写具体类型标签（姓名 / 机构 / 地址 / 籍贯…），
  * 区别只在「是否保留原文残片（body）」：
  *  - labeled：李*〔姓名·ab12cd〕  保留残片 + 具体类型 + 编码，可还原（默认）
  *  - generic：〔姓名·ab12cd〕    不保留残片，正文只留类型编码，可还原，版式影响小
@@ -71,7 +71,7 @@ export const hasPlainMark = (text) => String(text || '').includes(PLAIN_MARK);
 
 export const TYPE_LABEL = {
   phone: '手机号', idCard: '身份证', bank: '银行卡', email: '邮箱',
-  name: '姓名', address: '住址', passport: '护照', plate: '车牌',
+  name: '姓名', address: '地址', passport: '护照', plate: '车牌',
   caseNo: '案号', license: '执业证号', org: '机构名称',
   landline: '固定电话', im: '社交账号', hkmt: '港澳台证件', uscc: '统一社会信用代码',
   native: '籍贯',
@@ -395,7 +395,7 @@ export function maskEdits(text, vault, options = {}) {
       ? bounds.filter((b) => b > it.start && b < it.end).sort((a, b) => a - b)
       : null;
     if (inner && inner.length) {
-      // 跨文本节点实体：整条按正常屏蔽形态输出（如「某省……室〔住址·xxx〕」），
+      // 跨文本节点实体：整条按正常屏蔽形态输出（如「某省……室〔地址·xxx〕」），
       // 屏蔽值整体落在首个节点，其余节点清空；同时把原始分段长度记进编码，
       // 还原时再按这些长度把原文逐段放回原节点，保证 Office 往返逐字节一致。
       const cuts = [it.start, ...inner, it.end];

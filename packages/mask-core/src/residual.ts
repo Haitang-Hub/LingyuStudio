@@ -28,6 +28,17 @@ export function residualCheckDetailed(maskedText, toggles, knownNames?, knownEnt
 }
 
 export function residualGate(maskedText, toggles, opts = {}, outPath) {
+  // 正文完整性优先：屏蔽值映射回读后若非敏感正文缺字，直接阻断交付，
+  // 这类损坏不属于「敏感信息残留」，复检同源检测器发现不了。
+  if (opts && opts.integrity) {
+    try { if (typeof opts.removeArtifact === 'function') opts.removeArtifact(outPath) } catch { /* 锁定时仅阻断 */ }
+    return {
+      ok: false,
+      skipped: 'text-integrity',
+      reason: '屏蔽后非敏感正文发生缺失，已阻断交付',
+      integrity: opts.integrity,
+    }
+  }
   // 文件独立：复检只用本次产物文本和同源显式实体，不读账本/缓存。
   const report = residualCheckDetailed(
     maskedText,

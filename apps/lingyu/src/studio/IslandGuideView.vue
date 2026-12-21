@@ -171,7 +171,7 @@ async function restoreDefault(): Promise<void> {
           </div>
           <div class="guide-item">
             <b>检测范围</b>
-            <p>手机号、身份证号、银行卡号、邮箱、姓名、住址等 15 类信息可单独开关；社交账号默认关闭。性别、年龄、生日、民族依法不屏蔽。</p>
+            <p>手机号、身份证号、银行卡号、邮箱、姓名、地址等 15 类信息可单独开关；社交账号默认关闭。性别、年龄、生日、民族依法不屏蔽。</p>
           </div>
           <div class="guide-item">
             <b>安全边界</b>
