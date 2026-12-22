@@ -134,6 +134,21 @@ const RELEASE_NOTES_V022 = [
   '',
   `完整记录：${REPO_URL}/releases/tag/v0.2.2`,
 ].join('\n')
+const RELEASE_NOTES_V025 = [
+  '灵屿工作室 v0.2.5 —— OCR 与用户信息提取页体验优化，抽取与核对修复，图片型 PDF 支持本机 OCR，脱敏标签与目录同步修复。',
+  '',
+  '【体验优化】',
+  '· OCR 扫描页载入 PDF 逐页显示进度（第 p / N 页），多文件载入显示进度遮罩',
+  '· 用户信息提取页右栏人员卡片可点击展开字段详情（可定位原文），提取过程显示百分比进度',
+  '· 要素模板导出只导出当前选中文档（按钮移至中栏，默认文件名「文档名-解码.txt」）；调解条款按执行时间与分期自动推算还款日期',
+  '',
+  '【修复】',
+  '· 「前后不匹配」只核对人员角色与标的总额；叙述章节整合为连贯段落；借款细项 / 利率 / 时间节点不再抽取',
+  '· 脱敏：「机构2/3/4 名称」复合标签不再漏识别，「地点」按地址识别；屏蔽后目录增量同步标题，含屏蔽编码的标题不再丢失',
+  '· 无文本层的图片型 PDF 导入时逐页栅格化走本机 OCR',
+  '',
+  `完整记录：${REPO_URL}/releases/tag/v0.2.5`,
+].join('\n')
 const RELEASE_NOTES_V024 = [
   '灵屿工作室 v0.2.4 —— 脱敏引擎修复《解码.docx》实测发现的 8 类问题，新增回归测试；用户信息导出新增「导出要素模板」。',
   '',
@@ -163,6 +178,13 @@ const RELEASE_NOTES_V023 = [
   `完整记录：${REPO_URL}/releases/tag/v0.2.3`,
 ].join('\n')
 const FALLBACK_RELEASES: ReleaseItem[] = [
+  {
+    tag_name: 'v0.2.5',
+    name: '灵屿工作室 v0.2.5',
+    body: RELEASE_NOTES_V025,
+    published_at: '2026-12-22T13:40:00Z',
+    html_url: 'https://github.com/Haitang-Hub/LingyuStudio/releases/tag/v0.2.5',
+  },
   {
     tag_name: 'v0.2.4',
     name: '灵屿工作室 v0.2.4',
@@ -223,7 +245,7 @@ async function loadAppVersion() {
   try {
     appVersion.value = await getVersion()
   } catch {
-    appVersion.value = '0.2.4'
+    appVersion.value = '0.2.5'
   }
 }
 
@@ -415,7 +437,7 @@ const replaceHits = computed(() => isWord.value ? hitsForField(searchQuery.value
 const replaceCount = computed(() => replaceHits.value.length)
 const downloadOpen = ref(false)
 const downloadWrapRef = ref<HTMLElement | null>(null)
-/** 人员信息页导出菜单：CSV / TXT */
+/** 人员信息页导出菜单：CSV / TXT（全量导出）；要素模板按当前文档从页面中栏导出 */
 const userExportOpen = ref(false)
 const userExportWrapRef = ref<HTMLElement | null>(null)
 
@@ -2669,7 +2691,7 @@ function toggleUserExport() {
   userExportOpen.value = next
 }
 
-async function exportUserInfo(format: 'csv' | 'txt' | 'template') {
+async function exportUserInfo(format: 'csv' | 'txt') {
   userExportOpen.value = false
   await userInfoRef.value?.exportData(format)
 }
@@ -2802,9 +2824,6 @@ onMounted(() => {
               </button>
               <button :disabled="!userInfoRef?.getItemCount()" @click="exportUserInfo('txt')">
                 <span>导出 TXT</span><small>文本</small>
-              </button>
-              <button :disabled="!userInfoRef?.getItemCount()" @click="exportUserInfo('template')">
-                <span>导出要素模板</span><small>解码.txt</small>
               </button>
             </div>
           </div>

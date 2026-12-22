@@ -214,6 +214,7 @@ async function addPdfBytes(name: string, bytes: Uint8Array): Promise<void> {
   pdfDocs.set(name, doc)
   const created: ScanItem[] = []
   for (let p = 1; p <= doc.numPages; p++) {
+    progress.value = `${name} · 正在载入第 ${p} / ${doc.numPages} 页`
     try {
       const page = await doc.getPage(p)
       const base = page.getViewport({ scale: 1 })
@@ -226,22 +227,26 @@ async function addPdfBytes(name: string, bytes: Uint8Array): Promise<void> {
       if (!ctx) continue
       await page.render({ canvasContext: ctx, viewport }).promise
       const pageBytes = dataUrlBytes(canvas.toDataURL('image/png'))
-      created.push({
+      const item: ScanItem = {
         id: uid(), name: `${name} · 第 ${p} 页`, ext: 'png',
         pageIndex: p - 1, width: canvas.width, height: canvas.height, bytes: pageBytes,
         url: URL.createObjectURL(new Blob([pageBytes as BlobPart])),
         status: 'idle', error: '', elapsedMs: 0, allLines: [], lines: [], flowText: '', rawText: '', beforeMaskText: '', maskedTextSnapshot: '',
         roi: [], checked: false,
-      })
+      }
+      created.push(item)
+      // 每页渲染完就立即入队，用户能实时看到已载入的页数，不必等整份 PDF 生成完
+      items.value = [...items.value, item]
+      if (!activeId.value) activeId.value = item.id
     } catch {
       // 单页渲染失败不阻塞其余页
     }
   }
+  progress.value = ''
   if (!created.length) {
     showNotice(`${name}：没有可渲染的页面`, 'error')
     return
   }
-  items.value = [...items.value, ...created]
   activeId.value = created[0]!.id
   showNotice(`已添加 ${name}：${created.length} 页`)
 }
@@ -265,11 +270,21 @@ async function addFiles(files: File[], folders: string[] = []): Promise<void> {
   }
   if (bad.length) showNotice(`不支持的文件：${listNames(bad)}（仅支持图片与 PDF）`, 'error')
   else if (empty.length) showNotice(`文件是空的，无法识别：${listNames(empty)}`, 'error')
-  for (const file of usable) {
+  if (usable.length) {
+    busy.value = true
+    busyLabel.value = '正在载入文档…'
     try {
-      await addBytes(file.name, new Uint8Array(await file.arrayBuffer()))
-    } catch (error) {
-      showNotice(`${file.name}：${error instanceof Error ? error.message : String(error)}`, 'error')
+      for (const file of usable) {
+        try {
+          await addBytes(file.name, new Uint8Array(await file.arrayBuffer()))
+        } catch (error) {
+          showNotice(`${file.name}：${error instanceof Error ? error.message : String(error)}`, 'error')
+        }
+      }
+    } finally {
+      busy.value = false
+      busyLabel.value = ''
+      progress.value = ''
     }
   }
   // 文件夹问题比「已添加」更重要，放在最后覆盖提示
@@ -277,13 +292,22 @@ async function addFiles(files: File[], folders: string[] = []): Promise<void> {
 }
 
 async function addPaths(paths: string[]): Promise<void> {
-  for (const path of paths) {
-    const name = path.split(/[\\/]/).pop() || path
-    try {
-      await addBytes(name, await readBytes(path))
-    } catch (error) {
-      showNotice(`${name}：${error instanceof Error ? error.message : String(error)}`, 'error')
+  if (!paths.length) return
+  busy.value = true
+  busyLabel.value = '正在载入文档…'
+  try {
+    for (const path of paths) {
+      const name = path.split(/[\\/]/).pop() || path
+      try {
+        await addBytes(name, await readBytes(path))
+      } catch (error) {
+        showNotice(`${name}：${error instanceof Error ? error.message : String(error)}`, 'error')
+      }
     }
+  } finally {
+    busy.value = false
+    busyLabel.value = ''
+    progress.value = ''
   }
 }
 
@@ -949,7 +973,7 @@ onBeforeUnmount(() => {
       </div>
 
       <div v-if="notice" class="scan-notice" :class="notice.kind">{{ notice.text }}</div>
-      <div v-if="busy" class="scan-busy"><LoaderCircle :size="14" class="spin" /> {{ busyLabel }}</div>
+      <div v-if="busy" class="scan-busy"><LoaderCircle :size="14" class="spin" /> {{ busyLabel }}<span v-if="progress" class="busy-progress">{{ progress }}</span></div>
     </section>
 
     <aside v-if="!props.toolsCollapsed" class="scan-tools" :style="{ width: `${props.toolsWidth || 310}px` }">
@@ -1103,6 +1127,7 @@ onBeforeUnmount(() => {
 .scan-notice { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 10; max-width: 80%; padding: 7px 12px; border-radius: 8px; font-size: 11.5px; background: #fff; border: 1px solid var(--border); box-shadow: 0 6px 18px rgba(15,23,42,.1); }
 .scan-notice.error { border-color: var(--red); color: var(--red); }
 .scan-busy { position: absolute; right: 12px; top: 48px; z-index: 10; display: flex; align-items: center; gap: 6px; padding: 5px 9px; border-radius: 7px; background: #fff; border: 1px solid var(--border); color: var(--accent); font-size: 11px; }
+.scan-busy .busy-progress { color: var(--muted); font-variant-numeric: tabular-nums; }
 .spin { animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 

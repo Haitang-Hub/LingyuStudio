@@ -103,4 +103,282 @@ assert.equal(gate.ok, false, '正文缺字时应阻断交付');
 assert.equal(gate.skipped, 'text-integrity');
 assert.ok(removed, '阻断时应移除本次生成的产物');
 
+// 字段行里「机构2/3/4名称」带序号的复合标签必须识别：否则上一字段（记录员）的值
+// 一路吞到文末，被当成以「人民法院」结尾的超长机构，吞掉机构2/3/4 和记录员姓名。
+const orgFieldText = [
+  '机构1名称：阜阳市颍东区智普民商事调解中心',
+  '案号：(2026)调00000000号',
+  '案由：买卖合同纠纷',
+  '年份：2026',
+  '地点：驻颍泉法院诉讼服务中心调解室',
+  '调解员：张小凡',
+  '记录员：李悦',
+  '机构2名称：阜阳市颍东区人民法院诉调对接中心',
+  '机构3名称：颍泉区人民法院',
+  '机构4名称：阜阳市颍东区人民法院',
+].join('\n');
+const orgFieldSpans = detect(orgFieldText, { toggles }).items
+  .map((it) => `${it.type}:${orgFieldText.slice(it.start, it.end)}`);
+assert.ok(!orgFieldSpans.some((s) => s.includes('\n')), '不得出现跨行的超长实体吞掉多个字段');
+for (const nm of ['张小凡', '李悦']) {
+  assert.ok(orgFieldSpans.includes('name:' + nm), `记录员/调解员姓名应单独识别：${nm}`);
+}
+for (const org of [
+  '阜阳市颍东区智普民商事调解中心', '阜阳市颍东区人民法院诉调对接中心',
+  '颍泉区人民法院', '阜阳市颍东区人民法院',
+]) {
+  assert.ok(orgFieldSpans.includes('org:' + org), `带序号机构名称字段应各自识别：${org}`);
+}
+assert.ok(orgFieldSpans.includes('address:驻颍泉法院诉讼服务中心调解室'), '地点字段的值应按地址识别并屏蔽');
+const orgFieldMasked = maskText(orgFieldText, new Vault('orgfield'), { toggles, maskStyle: 'generic' }).masked;
+for (const nm of ['李悦', '张小凡', '颍泉法院诉讼服务中心调解室']) {
+  assert.ok(!orgFieldMasked.includes(nm), `屏蔽结果不得残留：${nm}`);
+}
+for (const keep of ['机构1名称：', '机构2名称：', '机构3名称：', '机构4名称：', '地点：', '记录员：']) {
+  assert.ok(orgFieldMasked.includes(keep), `屏蔽结果应保留字段标签：${keep}`);
+}
+
+// 目录一致性：屏蔽后不能用 inferOutline 对页文本重推目录——Word→PDF 预览的文本层
+// 会把「一、…」「二、…」条款行当成标题，灌进一堆与原文不符的伪目录项，
+// matchOutline 又据此把正文误判为标题，目录与阅读排版会一起漂移。
+// 正确做法是在打开时识别的目录上，按同一套编辑只增量替换 title。
+const { inferOutline } = require(path.resolve(__dirname, '..', '..', 'engine', 'src', 'outline.ts'));
+const { consumeEditsInParts } = require(path.join(src, 'selection.ts'));
+const outlineEdits = [{ from: '阜阳博樽', to: '〔姓名·8e6005〕' }];
+const pdfLikePage = {
+  text: [
+    '调解笔录',
+    '申请人：〔姓名·8e6005〕与被申请人买卖合同纠纷',
+    '一、被申请人应支付申请人货款7696元',
+    '二、如被申请人未按期履行支付义务',
+  ].join('\n'),
+};
+const reInferred = inferOutline([pdfLikePage]);
+assert.ok(reInferred.some((o) => /^[一二]、/.test(o.title)), '重推目录确实会把条款行误判为标题（故不可用于屏蔽后目录）');
+const baseOutline = [
+  { id: 'ol-0', title: '调解笔录', pageIndex: 0, top: 0.12, level: 1 },
+  { id: 'ol-1', title: '阜阳博樽保证书', pageIndex: 2, top: 0.3, level: 1 },
+];
+const synced = baseOutline.map((o) => ({
+  ...o, title: consumeEditsInParts([o.title], outlineEdits.map((e) => ({ ...e })))[0] ?? o.title,
+}));
+assert.deepEqual(
+  synced.map((o) => [o.id, o.level, o.pageIndex, o.top]),
+  baseOutline.map((o) => [o.id, o.level, o.pageIndex, o.top]),
+  '屏蔽后目录条目数/层级/页码/定位必须保持不变',
+);
+assert.equal(synced[1].title, '〔姓名·8e6005〕保证书', '标题内被屏蔽文字应与正文同步替换');
+
+// 解码模板日期推算：执行时间默认按「距 28 号不足一周写下月，否则本月」，
+// 还款期限/首期/尾期按执行时间所在月 + 分期期数推算，均可手改。
+const extractSrc = path.resolve(__dirname, '..', '..', '..', 'apps', 'lingyu', 'src', 'studio', 'userinfo', 'extract.ts');
+const { defaultExecuteTime, deriveRepayDates } = require(extractSrc);
+for (const [d, expected] of [
+  [new Date(2026, 11, 20), '2026年12月'], // 差 8 天 → 本月
+  [new Date(2026, 11, 21), '2026年12月'], // 整 7 天 → 本月
+  [new Date(2026, 11, 22), '2027年1月'],  // 差 6 天 → 下月
+  [new Date(2026, 11, 29), '2027年1月'],  // 已过 28 → 下月
+]) {
+  assert.equal(defaultExecuteTime(d), expected, `执行时间默认值：${d.getMonth() + 1}/${d.getDate()}`);
+}
+assert.deepEqual(
+  deriveRepayDates({ executeTime: '2026年11月', installments: '2300元分16期，每月2000元，最后尾期1224元' }),
+  { firstTime: '2026年11月', lastTime: '2028年2月', repayTerm: '2026年11月至2028年2月' },
+  '16 期：首期在 2026 年 11 月，尾期为 +15 个月',
+);
+assert.deepEqual(deriveRepayDates({ executeTime: '2027-1', installments: '分6期' }), {
+  firstTime: '2027年1月', lastTime: '2027年6月', repayTerm: '2027年1月至2027年6月',
+}, '支持 2027-1 写法与纯期数文本');
+assert.deepEqual(deriveRepayDates({ executeTime: '2027年1月' }), { firstTime: '2027年1月' }, '没有期数时只填首期时间');
+assert.deepEqual(deriveRepayDates({ installments: '分6期' }), {}, '没有执行时间时不推算');
+
+// 前后不匹配只核对人员角色与标的总额；借款细项 / 利率 / 时间 / 叙述章节一律不参与
+const { detectFactConflicts, detectPersonConflicts, hasConflict } = require(extractSrc);
+const fv = (value) => ({ value, where: ['测试 · 第1段'] });
+const checkFacts = [
+  { key: 'interestRate', label: '约定利率', values: [fv('12%/年'), fv('月利率2%')] },
+  { key: 'statement', label: '事实和理由', values: [fv('合同签订情况'), fv('签订时间、地点等')] },
+  { key: 'claimBasis', label: '诉讼请求和依据', values: [fv('甲'), fv('乙')] },
+  { key: 'evidence', label: '证据清单', values: [fv('1.《借条》'), fv('2.《收据》')] },
+  { key: 'interestMethod', label: '利息计算方式', values: [fv('按LPR四倍'), fv('按月息2%')] },
+  { key: 'principal', label: '借款本金', values: [fv('9000'), fv('9500')] },
+  { key: 'interestStart', label: '利息起算日', values: [fv('2026年6月13日'), fv('2026年7月1日')] },
+  { key: 'timeNode', label: '时间节点', values: [fv('2026年9月12日'), fv('2026年9月13日')] },
+  { key: 'claimAmount', label: '标的总额', values: [fv('9000'), fv('9500')] },
+  { key: 'mediator', label: '调解员', values: [fv('张小凡'), fv('李悦')] },
+];
+assert.deepEqual(
+  detectFactConflicts(checkFacts).map((c) => c.field),
+  ['标的总额', '调解员'],
+  '只保留标的总额与人员角色冲突，其余字段不报',
+);
+assert.equal(hasConflict('statement', checkFacts[1].values), false, '叙述章节不标文书内不一致');
+assert.equal(hasConflict('interestRate', checkFacts[0].values), false, '约定利率不标文书内不一致');
+assert.equal(hasConflict('principal', checkFacts[5].values), false, '借款本金不标文书内不一致');
+assert.equal(hasConflict('interestStart', checkFacts[6].values), false, '利息起算日不标文书内不一致');
+assert.equal(hasConflict('timeNode', checkFacts[7].values), false, '时间节点不标文书内不一致');
+assert.equal(hasConflict('name', [fv('李小龙'), fv('广亮')]), true, '人员姓名冲突仍保留');
+assert.equal(detectPersonConflicts([{
+  id: 'x', name: '李小龙', roles: [], occurrences: 2,
+  fields: { name: [fv('李小龙')], phone: [fv('13955806699'), fv('13955806698')] },
+  where: [], documents: [],
+}]).length, 1, '人员字段冲突仍保留');
+
+// 案件要素：叙述章节整章合成单条完整文本，不跳转；PDF 表格跨行标签归位
+const joinSrc = fs.readFileSync(extractSrc, 'utf8').match(/function joinNarrativeLines\(lines: string\[\]\): string \{[\s\S]*?\n\}/)[0];
+const joinMod = { exports: {} };
+new Function('module', 'exports', ts.transpileModule(joinSrc + '\nmodule.exports = joinNarrativeLines;', {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText)(joinMod, joinMod.exports);
+for (const [input, expected] of [
+  [['合同签订情况（名称、编号、2026年6月13日，被告向原告借款9000元。被告向原告出具借条一份，收', '签订时间、地点等）条一份。'],
+    '合同签订情况（名称、编号、签订时间、地点等）2026年6月13日，被告向原告借款9000元。被告向原告出具借条一份，收条一份。'],
+  [['本金截至2026年10月8日止，尚欠本金9000元（依法判令被告向原告偿还借款', '本金9000元）；'],
+    '本金截至2026年10月8日止，尚欠本金9000元（依法判令被告向原告偿还借款本金9000元）；'],
+  [['是否请求支付至实际清偿之日止：是□否□（1、依法判令被告自借款之日起，按照全国银行间同业拆借中心公布的一年期贷款市场报价利率的四倍计', '算至款清之日止）；'],
+    '是否请求支付至实际清偿之日止：是□否□（1、依法判令被告自借款之日起，按照全国银行间同业拆借中心公布的一年期贷款市场报价利率的四倍计算至款清之日止）；'],
+  [['其他需要说明的内容（可另附', '页）'], '其他需要说明的内容（可另附页）'],
+  [['是否签订物的担保（抵押、质是□签订时间：年月日', '押）合同'],
+    '是否签订物的担保（抵押、质押）合同是□签订时间：年月日'],
+]) {
+  assert.equal(joinMod.exports(input), expected, 'PDF 表格跨行标签应归位到完整文本');
+}
+
+// 借款细项 / 利率 / 时间 / 信用代码等字段不再抽取，也不进入三种导出
+const { extractUserInfo, buildUserInfoExport } = require(extractSrc);
+const removedLabels = [
+  '借款本金', '约定利率', '利息计算方式', '利息起算日', '后续利息起算日', '时间节点',
+  '合同总价', '律师费', '法律咨询/诉讼指导费', '统一社会信用代码', '原告与被告关系',
+];
+const sampleText = [
+  '案由：民间借贷纠纷',
+  '标的总额：9350元',
+  '尚欠借款本金9000元',
+  '约定利率：月利率2%',
+  '利息起算日：2026年6月13日',
+  '时间节点：2026年9月12日',
+  '合同总价：1000元',
+  '律师费：200元',
+  '法律咨询及诉讼指导费用100元',
+  '统一社会信用代码：91340100MA2N1234X',
+  '原告与被告关系：借贷关系',
+].join('\n');
+const sampleResult = extractUserInfo(sampleText, '测试文档');
+for (const label of removedLabels) {
+  assert.equal(sampleResult.facts.some((f) => f.label === label), false, `抽取结果不应再含 ${label}`);
+}
+assert.equal(sampleResult.facts.some((f) => f.key === 'claimAmount'), true, '标的总额仍应保留');
+for (const format of ['csv', 'txt', 'template']) {
+  const out = buildUserInfoExport([{ name: '测试文档', result: sampleResult }], format);
+  for (const label of removedLabels) {
+    assert.equal(out.includes(label), false, `${format} 导出不应含 ${label}`);
+  }
+}
+
+// 要素式起诉状的「诉讼请求和依据 / 事实和理由」应整理成连贯段落，而非表单逐行罗列。
+const saleComplaint = [
+  '（买卖合同纠纷）',
+  '原告（自然人）',
+  '姓名：陆小果',
+  '被告（自然人）',
+  '姓名：李玄策',
+  '诉讼请求和依据',
+  '1.给付价款（元）',
+  '14700元',
+  '2.迟延给付价款的利息（违约金）',
+  '截至2026年8月22日止，迟延给付价款的利息730.57元，以14700元为基数按照一年期全国银行间同业拆借中心公布的贷款市场报价利率标准计算；',
+  '7.是否主张实现债权的费用',
+  '是 费用明细：判令本案法律咨询及诉讼指导费用3042元由被告承担',
+  '8.其他请求',
+  '判令被告承担本案诉讼费',
+  '9.标的总额',
+  '18472.57元',
+  '10.请求依据',
+  '合同约定：口头买卖合同、欠条；',
+  '法律规定：《中华人民共和国民事诉讼法》第一百二十二条',
+  '事实与理由',
+  '原告与被告于2024年达成口头买卖协议，约定原告向被告出售活牛2头，总价款为人民币29700元。双方当场签订欠条。原告依约将2头活牛交付给被告，被告仅支付13000元。原告多次向被告催讨，被告均以各种理由推脱，至今未付。',
+  '原告认为，原告与被告之间的买卖合同关系合法有效，原告已按约履行了交付活牛的义务。因此，被告依法应当承担支付剩余全部货款的责任。',
+].join('\n');
+const saleRes = extractUserInfo(saleComplaint, '买卖');
+const saleClaim = saleRes.facts.find((f) => f.key === 'claimBasis');
+const saleState = saleRes.facts.find((f) => f.key === 'statement');
+assert.ok(saleClaim && saleClaim.values.length === 1, '诉讼请求和依据应为单条段落');
+assert.ok(!saleClaim.values[0].value.includes('1.给付价款'), '不应保留表单标签');
+assert.ok(/货款14700元/.test(saleClaim.values[0].value), '应填入给付价款');
+assert.ok(/逾期付款利息（截至2026年8月22日为730\.57元/.test(saleClaim.values[0].value), '应填入逾期利息');
+assert.ok(/标的额合计18472\.57元/.test(saleClaim.values[0].value), '标的总额应完整（非57元）');
+assert.ok(saleState && saleState.values.length === 1, '事实和理由应为单条段落');
+assert.ok(/原告认为双方的买卖合同关系合法有效/.test(saleState.values[0].value), '法理段应润色为连贯表述');
+
+const loanComplaint = [
+  '（民间借贷纠纷）',
+  '原告（自然人）',
+  '姓名：广亮',
+  '被告（自然人）',
+  '姓名：李小龙',
+  '诉讼请求和依据',
+  '1.本金',
+  '截至2026年10月8日止，尚欠本金9000元；',
+  '2.利息',
+  '截至2026年10月8日止，欠利息350元；计算方式：自借款之日起，按照全国银行间同业拆借中心公布的一年期贷款市场报价利率的四倍计算至款清之日止',
+  '6.其他请求',
+  '本案一切诉讼费用由被告承担',
+  '7.标的总额',
+  '9350元',
+  '8.请求依据',
+  '合同约定：被告出具借条、收条各一份，向原告借款9000元，借款期限2026年6月13日至2026年9月12日，约定月利率2%；',
+  '法律规定：《中华人民共和国民法典》第六百六十七条；《最高人民法院关于审理民间借贷案件适用法律若干问题的规定》第二十五条',
+  '事实和理由',
+  '其他需要说明的内容（可另附页）',
+  '2026年6月13日，被告向原告借款9000元。被告出具借条一份、收条一份，双方约定借款期限为2026年6月13日至2026年9月12日，利息为月息2%。',
+].join('\n');
+const loanRes = extractUserInfo(loanComplaint, '借贷');
+const loanClaim = loanRes.facts.find((f) => f.key === 'claimBasis');
+const loanState = loanRes.facts.find((f) => f.key === 'statement');
+assert.ok(loanClaim && loanClaim.values.length === 1 && /本金9000元/.test(loanClaim.values[0].value), '借贷诉求成段并填入本金');
+assert.ok(/贷款市场报价利率的四倍计算至实际清偿之日止/.test(loanClaim.values[0].value), '借贷诉求填入利息计算方式');
+assert.ok(/借期自2026年6月13日至2026年9月12日/.test(loanClaim.values[0].value), '借贷诉求填入借期');
+assert.ok(/《中华人民共和国民法典》第六百六十七条及《最高人民法院/.test(loanClaim.values[0].value), '多部法条用「及」连接');
+assert.ok(loanState && loanState.values.length === 1, '借贷事实和理由应为单条段落');
+assert.ok(/被告李小龙向原告广亮借款9000元/.test(loanState.values[0].value), '借贷事实段填入当事人姓名');
+assert.ok(/借款期限自2026年6月13日至2026年9月12日，月利率2%，未设担保/.test(loanState.values[0].value), '借贷事实段填入期限/利率/担保');
+
+// PDF 文本层（按 y 坐标重建）里左列角色标题会落到姓名行之后：
+// 「姓名：广亮 … 原告（自然人）」这种顺序也应正确抽出三名当事人及各自角色。
+const pdfOrder = [
+  '当事人信息',
+  '姓名：广亮 性别：男 女',
+  '出生日期：1972年10月16日 民族：汉族',
+  '工作单位：无 职务：无 联系电话：13955806699',
+  '原告（自然人）',
+  '住所地：安徽省临安市广上区中南大道129号中京花苑4幢505室',
+  '证件类型：居民身份证',
+  '证件号码：342101197210162027',
+  '有 姓名：张军',
+  '委托诉讼代理人',
+  '单位：临安弘大律师事务所 职务：律师 联系电话：13955806699',
+  '送达地址（所填信息等）及收件人、电话',
+  '地址：临安市广上区中南大道129号中京花苑4幢505室',
+  '收件人：广亮',
+  '电话：13955806699',
+  '姓名：李小龙 性别：男 女',
+  '出生日期：1986年11月28日出生 民族：汉族',
+  '被告（自然人）',
+  '工作单位：无 职务：无 联系电话：18269994455',
+  '住所地：临安市颍泉区循环经济园区潘寨居委会冯庄1号1户',
+  '证件号码：341204198611282233',
+  '诉讼请求和依据',
+].join('\n');
+const pdfOrderRes = extractUserInfo(pdfOrder, 'PDF顺序');
+assert.deepEqual(
+  pdfOrderRes.persons.map((p) => p.name).sort(),
+  ['广亮', '张军', '李小龙'].sort(),
+  '姓名先于角色标题的 PDF 文本层也应抽出全部三人',
+);
+const roleByName = Object.fromEntries(pdfOrderRes.persons.map((p) => [p.name, p.roles.join('/')]));
+assert.ok(/原告/.test(roleByName['广亮'] || ''), '广亮应识别为原告');
+assert.ok(/委托诉讼代理人|律师/.test(roleByName['张军'] || ''), '张军应识别为代理人');
+assert.ok(/被告/.test(roleByName['李小龙'] || ''), '李小龙应识别为被告');
+
 console.log('mask-core regression: ALL PASS');

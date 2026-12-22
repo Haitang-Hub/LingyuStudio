@@ -125,7 +125,10 @@ function extractHeadingHints(xml: string): DocHeadingHint[] {
     const text = [...body.matchAll(/<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>/g)]
       .map((t) => decodeXml(t[1] ?? '')).join('').replace(/\s+/g, ' ').trim()
     const key = text.replace(/\s+/g, '')
-    if (key.length < 2 || key.length > 30 || /\d/.test(key)) continue
+    // 屏蔽编码里的数字（〔姓名·8e6005〕）不是标题里的序号/日期：工作副本重新解析时
+    // 必须剔除后再判断，否则含编码的真实标题会被整段丢弃，目录和阅读排版随之漂移。
+    const probe = key.replace(/〔[^〕]*〕/g, '')
+    if (key.length < 2 || probe.length > 30 || /\d/.test(probe)) continue
     const jc = body.match(/<w:jc\b[^>]*w:val="([^"]+)"/)?.[1] ?? ''
     const center = jc === 'center' || jc === '1'
     const sizes = [...body.matchAll(/<w:sz\b[^>]*w:val="(\d+)"/g)].map((v) => Number(v[1]) / 2)
@@ -143,8 +146,11 @@ function extractHeadingHints(xml: string): DocHeadingHint[] {
  */
 function isLetterhead(text: string): boolean {
   const key = text.replace(/\s+/g, '')
-  return /(调解中心|人民法院|检察院|委员会|事务所|服务中心|管理局|支队|大队)$/.test(key)
-    && !/(书|录|表|单|函|须知|公示|协议)$/.test(key)
+  // 抬头判定同样剔除屏蔽编码；整段被替换成编码时仍是抬头，不该变成一条「〔机构·…〕」目录项
+  const probe = key.replace(/〔[^〕]*〕/g, '')
+  if (!probe) return true
+  return /(调解中心|人民法院|检察院|委员会|事务所|服务中心|管理局|支队|大队)$/.test(probe)
+    && !/(书|录|表|单|函|须知|公示|协议)$/.test(probe)
 }
 
 /** 按原文标题提示在解析后的页面里定位，重建目录（保留跨页重复标题，排除机构名抬头） */

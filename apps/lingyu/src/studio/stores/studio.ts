@@ -15,7 +15,6 @@ import {
   type Result,
 } from '../api'
 import { removeFile, workDirClean, docxToPdf, fileExists, fileStat, readBytes, writeBytes, basename, consumeEditsInParts } from '@lingyu/mask-core'
-import { inferOutline } from '@lingyu/engine'
 import { ensureStore, isWorkFile, maskCurrentDoc, restoreCurrentDoc, maskTextsDocx, restoreCodesDocx, redactRectsPdf, replaceTextsDocx, workingTargetFor, resolveConvertedPdfPath, type MaskOutcome, type MaskTarget } from '../mask-actions'
 import type { DocBlock, DocIR, DocOutlineItem, StudioSession } from '@lingyu/shared'
 
@@ -161,9 +160,17 @@ function applyTextEditsToDoc(doc: DocIR, edits: MaskOutcome['textEdits']): void 
       text: consumeEditsInParts([h.text], hintPending)[0] ?? h.text,
     }))
   }
-  // 目录按更新后的页文本重新推断：旧做法是拿「剩余编辑」猜着改截断标题，
-  // 屏蔽后正文与目录容易错位（页码、标题前缀对不上），导致跳转与标题样式失配。
-  doc.outline = inferOutline(doc.pages || [])
+  // 目录沿用打开时按原文格式识别的结果：条目数、层级、页码、跳转矩形都不变，
+  // 只把标题里被屏蔽的文字按同一套编辑同步替换，与 headingHints 保持同一口径。
+  // 不能用 inferOutline 对屏蔽后的页文本重推——那会把「一、被申请人…」这类条款
+  // 当成标题、灌进一堆截断的伪目录项，matchOutline 随之把正文误判为标题，
+  // 目录与阅读排版就都跟原文档不一致了。
+  if (doc.outline?.length) {
+    doc.outline = doc.outline.map((o) => {
+      const titlePending = edits.map((e) => ({ ...e }))
+      return { ...o, title: consumeEditsInParts([o.title], titlePending)[0] ?? o.title }
+    })
+  }
 }
 
 /**

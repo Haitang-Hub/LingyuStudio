@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch, nextTick, onMounted, onActivated, onDeactivated, onBeforeUnmount } from 'vue'
+import { ref, reactive, computed, watch, nextTick, onMounted, onActivated, onDeactivated, onBeforeUnmount } from 'vue'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import {
@@ -8,14 +8,15 @@ import {
 import {
   FilePlus2, FileText, X, Search, UserRoundSearch,
   AlertTriangle, CheckCircle2, MapPin, Layers3, ChevronLeft, ChevronRight, Scale,
-  Replace, Wand2, Undo2, FolderOpen, ChevronDown, ChevronUp,
+  Replace, Wand2, Undo2, FolderOpen, ChevronDown, ChevronUp, LoaderCircle, Download,
 } from 'lucide-vue-next'
 import { ingestFile, ingestBytes } from './ai/ingest'
 import { collectDropped, foldersNotice, listNames, extOfName } from './dropFiles'
 import {
   extractUserInfo, hasConflict, buildUserInfoExport,
   buildReplacementRows, placeholderFor, replacementPairs, applyTextReplacements,
-  defaultTemplateFill, TEMPLATE_SAVED_FIELDS, TEMPLATE_INPUT_FIELDS,
+  defaultTemplateFill, defaultExecuteTime, deriveRepayDates, TEMPLATE_SAVED_FIELDS, TEMPLATE_INPUT_FIELDS,
+  FIELD_LABELS, PERSON_FIELD_ORDER,
   type ExtractResult, type FieldValue, type ExtractedPerson, type CaseFact, type ReplacementRow,
   type UserExportFormat, type TemplateFill,
 } from './userinfo/extract'
@@ -47,6 +48,8 @@ const PREVIEW_PAGE = 80
 const sources = ref<SourceDoc[]>([])
 const activeId = ref<number | null>(null)
 const selectedPersonId = ref('')
+/** 右栏展开查看详情的人员 id（点击人物卡片展开 / 收起） */
+const expandedPersonId = ref('')
 const query = ref('')
 const previewPage = ref(0)
 const focusLine = ref<number | null>(null)
@@ -60,6 +63,10 @@ const jumpList = ref<JumpOccurrence[]>([])
 const jumpIndex = ref(0)
 const jumpLabel = ref('')
 const busy = ref('')
+/** 提取进度：当前第几个 / 总数、当前文件名 */
+const busyStep = ref('')
+const busyFile = ref('')
+const busyPercent = ref(0)
 const notice = ref<{ text: string; kind: 'ok' | 'error' } | null>(null)
 const dragging = ref(false)
 let noticeTimer: number | undefined
@@ -334,9 +341,11 @@ function whereInDoc(v: FieldValue, doc: string): string {
 function factMainValue(f: CaseFact): string {
   return f.values[0]?.value || ''
 }
-/** 左栏卡片展示用：前 n 项案件要素 */
+/** 左栏卡片不展示长文本叙述章节；中栏核对与导出仍保留 */
+const CARD_HIDDEN_FACT_KEYS = new Set(['claimBasis', 'statement', 'evidence'])
+/** 左栏卡片展示用：前 n 项案件要素，隐藏诉讼请求和依据 / 事实和理由 / 证据清单 */
 function cardFacts(s: SourceDoc): CaseFact[] {
-  return s.result.facts.slice(0, 5)
+  return s.result.facts.slice(0, 5).filter((f) => !CARD_HIDDEN_FACT_KEYS.has(f.key))
 }
 /** 左栏卡片展示用：人员姓名 + 首个身份 */
 function cardPersons(s: SourceDoc): Array<{ id: string; name: string; role: string }> {
@@ -356,6 +365,29 @@ function selectPerson(p: ExtractedPerson): void {
   locateWhere(p.where, undefined, `${p.name} · 出现位置`)
 }
 
+/** 右栏点击人物：展开/收起该人的字段详情；展开时同步选中并定位原文 */
+function togglePerson(p: ExtractedPerson): void {
+  if (expandedPersonId.value === p.id) {
+    expandedPersonId.value = ''
+    return
+  }
+  expandedPersonId.value = p.id
+  selectPerson(p)
+}
+
+/** 右栏人员详情里展示的字段列表：按固定顺序排列，未列出的字段排后面 */
+function personFieldList(p: ExtractedPerson): Array<{ key: string; label: string; values: FieldValue[]; conflict: boolean }> {
+  const keys = Object.keys(p.fields).filter((k) => k !== 'name')
+  const ordered = [
+    ...PERSON_FIELD_ORDER.filter((k) => keys.includes(k)),
+    ...keys.filter((k) => !PERSON_FIELD_ORDER.includes(k)).sort(),
+  ]
+  return ordered.map((key) => {
+    const values = p.fields[key] || []
+    return { key, label: FIELD_LABELS[key] || key, values, conflict: hasConflict(key, values) }
+  })
+}
+
 function selectSource(id: number): void {
   activeId.value = id
   previewPage.value = 0
@@ -363,6 +395,7 @@ function selectSource(id: number): void {
   jumpList.value = []
   jumpIndex.value = -1
   jumpLabel.value = ''
+  expandedPersonId.value = ''
   // 整页跟随所选文档：切换后清空关键词并选中该文档第一位人员
   query.value = ''
   const doc = sources.value.find((s) => s.id === id)
@@ -440,7 +473,7 @@ watch([previewPage, focusLine, activeId], async () => {
 })
 
 /** 老式 .doc/.dot 先转临时 .docx；其余按磁盘路径或内存字节读取 */
-async function readIngest(src: SourceInput): Promise<{ name: string; text: string }> {
+async function readIngest(src: SourceInput): Promise<{ name: string; text: string; note?: string }> {
   let path = src.path || ''
   if (/\.(doc|dot)$/i.test(src.name)) {
     if (!path) {
@@ -453,11 +486,11 @@ async function readIngest(src: SourceInput): Promise<{ name: string; text: strin
   }
   if (path) {
     const ing = await ingestFile(path)
-    return { name: src.name || ing.name, text: ing.text }
+    return { name: src.name || ing.name, text: ing.text, note: ing.note }
   }
   if (src.bytes) {
     const ing = await ingestBytes(src.name, src.bytes)
-    return { name: src.name || ing.name, text: ing.text }
+    return { name: src.name || ing.name, text: ing.text, note: ing.note }
   }
   throw new Error('缺少文件路径或内容')
 }
@@ -465,9 +498,17 @@ async function readIngest(src: SourceInput): Promise<{ name: string; text: strin
 async function addSources(items: SourceInput[]): Promise<void> {
   if (!items.length) return
   busy.value = '正在提取文档信息…'
+  busyStep.value = ''
+  busyFile.value = ''
+  busyPercent.value = 0
   let added = 0
   try {
-    for (const src of items) {
+    const total = items.length
+    for (let i = 0; i < total; i++) {
+      const src = items[i]!
+      busyStep.value = `${i + 1} / ${total}`
+      busyFile.value = src.name
+      busyPercent.value = Math.round((i / total) * 100)
       const ext = extOfName(src.name)
       if (!SUPPORTED.includes(ext)) {
         message(`${src.name}：暂不支持 .${ext}，请选 Word / PDF / 表格 / 文本 / 图片`, 'error')
@@ -480,25 +521,30 @@ async function addSources(items: SourceInput[]): Promise<void> {
         const ing = await readIngest(src)
         const name = src.name || ing.name
         const result = extractUserInfo(ing.text, name)
+        const noteTip = ing.note ? `（${ing.note}）` : ''
         if (dup) {
           dup.text = ing.text
           dup.result = result
           dup.bytes = src.bytes
-          message(`已重新提取 ${name}`)
+          message(`已重新提取 ${name}${noteTip}`)
         } else {
           const doc: SourceDoc = { id: seq++, name, path: key, bytes: src.bytes, text: ing.text, result }
           sources.value.push(doc)
           selectSource(doc.id)
-          message(`已提取 ${name}：${result.persons.length} 人，${result.conflicts.length} 处不一致`)
+          message(`已提取 ${name}：${result.persons.length} 人，${result.conflicts.length} 处不一致${noteTip}`)
         }
         added++
       } catch (e) {
         message(`${src.name}：${e instanceof Error ? e.message : String(e)}`, 'error')
       }
     }
+    busyPercent.value = 100
     if (added && !selectedPersonId.value) selectedPersonId.value = activeResult.value.persons[0]?.id || ''
   } finally {
     busy.value = ''
+    busyStep.value = ''
+    busyFile.value = ''
+    busyPercent.value = 0
   }
 }
 
@@ -631,6 +677,7 @@ function removeSource(id: number): void {
     focusLine.value = null
   }
   selectedPersonId.value = ''
+  expandedPersonId.value = ''
   undoSnapshot.value = null
   replaceRows.value = []
   message('已移除该文档的提取结果')
@@ -640,6 +687,7 @@ function clearAll(): void {
   sources.value = []
   activeId.value = null
   selectedPersonId.value = ''
+  expandedPersonId.value = ''
   query.value = ''
   previewPage.value = 0
   focusLine.value = null
@@ -663,9 +711,12 @@ async function reextract(): Promise<void> {
 const TEMPLATE_STORE_KEY = 'lingyu-template-fill'
 const templateOpen = ref(false)
 const templateFill = ref<TemplateFill>(defaultTemplateFill())
+/** 三个还款日期字段被用户手动改过就不再自动覆盖；点「按分期自动填入」重置 */
+const dateTouched = reactive({ repayTerm: false, firstTime: false, lastTime: false })
 
 /** 打开面板：保存型取上次填入值（无则用默认值），输入型每次清空 */
 function openTemplateDialog(): void {
+  if (!activeSource.value) { message('请先在左侧选择一份文档', 'error'); return }
   const base = defaultTemplateFill()
   try {
     const raw = localStorage.getItem(TEMPLATE_STORE_KEY)
@@ -679,11 +730,37 @@ function openTemplateDialog(): void {
   } catch { /* 本地存储不可用就用默认值 */ }
   // 年份恒为当前年份，不受上次保存值影响
   base.year = String(new Date().getFullYear())
+  // 执行时间按当天推算；没有沿用值，每次打开都重新算
+  base.executeTime = defaultExecuteTime()
   templateFill.value = base
+  autoFillDates(true)
   templateOpen.value = true
 }
 
 function closeTemplateDialog(): void { templateOpen.value = false }
+
+/** 用户手改了还款日期就标记，后续改分期/执行时间不再覆盖 */
+function markDateTouched(key: keyof TemplateFill): void {
+  if (key === 'repayTerm' || key === 'firstTime' || key === 'lastTime') dateTouched[key] = true
+}
+
+/** 按执行时间 + 分期推算还款期限/首期时间/尾期时间；force 时覆盖手改值 */
+function autoFillDates(force = false): void {
+  const derived = deriveRepayDates(templateFill.value)
+  for (const key of ['repayTerm', 'firstTime', 'lastTime'] as const) {
+    if (force || !dateTouched[key]) templateFill.value[key] = derived[key] ?? ''
+  }
+  if (force) {
+    dateTouched.repayTerm = false
+    dateTouched.firstTime = false
+    dateTouched.lastTime = false
+  }
+}
+
+watch(
+  () => [templateFill.value.executeTime, templateFill.value.installments, templateFill.value.first, templateFill.value.last],
+  () => autoFillDates(false),
+)
 
 /** 保存型字段落盘；输入型不保存，下次打开仍为空 */
 function persistTemplateSaved(): void {
@@ -692,32 +769,35 @@ function persistTemplateSaved(): void {
   try { localStorage.setItem(TEMPLATE_STORE_KEY, JSON.stringify(saved)) } catch { /* 容量不足忽略 */ }
 }
 
-/** 确认填写：先保存固定信息，再写出模板文件 */
+/** 确认填写：只导出当前选中文档；先保存固定信息，再写出模板文件 */
 async function confirmTemplateExport(): Promise<void> {
-  const docs = sources.value.map((s) => ({ name: s.name, result: s.result }))
+  const doc = activeSource.value
+  if (!doc) { message('请先在左侧选择一份文档', 'error'); return }
+  const docs = [{ name: doc.name, result: doc.result }]
   persistTemplateSaved()
   const content = buildUserInfoExport(docs, 'template', templateFill.value)
+  // 默认文件名沿用当前打开文档名（去扩展名）+「-解码」
+  const stem = doc.name.replace(/\.[^.\\/]+$/, '') || '解码'
   const target = await save({
-    title: '保存解码模板', defaultPath: '解码.txt',
+    title: '保存解码模板', defaultPath: `${stem}-解码.txt`,
     filters: [{ name: 'TXT 文本', extensions: ['txt'] }],
   })
   if (!target) return
   try {
     await writeBytes(target, new TextEncoder().encode(content))
     templateOpen.value = false
-    message(`已导出解码模板：${docs.length} 份文档`)
+    message(`已导出解码模板：${doc.name}`)
   } catch (e) {
     message(`导出失败：${e instanceof Error ? e.message : String(e)}`, 'error')
   }
 }
 
-/** 导出全部文档；按文档分段，每段含案件要素和人员信息，不带出现位置等附加内容 */
-async function exportData(format: UserExportFormat): Promise<void> {
+/** 导出全部文档（CSV / TXT）；模板导出走中栏标题栏，只导出当前文档 */
+async function exportData(format: Exclude<UserExportFormat, 'template'>): Promise<void> {
   const docs = sources.value.map((s) => ({ name: s.name, result: s.result }))
   const personCount = docs.reduce((n, d) => n + d.result.persons.length, 0)
   const factCount = docs.reduce((n, d) => n + d.result.facts.length, 0)
   if (!personCount && !factCount) { message('没有可导出的案件要素或人员信息', 'error'); return }
-  if (format === 'template') { openTemplateDialog(); return }
   const ext = format === 'csv' ? 'csv' : 'txt'
   const content = buildUserInfoExport(docs, format)
   const target = await save({
@@ -792,11 +872,15 @@ onBeforeUnmount(() => {
   <main class="pane pane-consistency">
     <header class="main-topbar">
       <div class="tb-left"><Scale :size="15" /><span class="tb-title">一致性核对 · 批量替换</span></div>
-      <div class="tb-stats">
-        <span v-if="conflicts.length" class="warn"><AlertTriangle :size="12" /> {{ conflicts.length }} 处不一致</span>
-        <span v-else-if="sources.length" class="ok"><CheckCircle2 :size="12" /> 未发现不一致</span>
-        <span><b>{{ persons.length }}</b> 人</span>
-        <span><b>{{ activeResult.deduped }}</b> 重复合并</span>
+      <div class="tb-right">
+        <div class="tb-stats">
+          <span v-if="conflicts.length" class="warn"><AlertTriangle :size="12" /> {{ conflicts.length }} 处不一致</span>
+          <span v-else-if="sources.length" class="ok"><CheckCircle2 :size="12" /> 未发现不一致</span>
+          <span><b>{{ persons.length }}</b> 人</span>
+          <span><b>{{ activeResult.deduped }}</b> 重复合并</span>
+        </div>
+        <button class="mini-btn tb-export" :disabled="!activeSource" title="按当前选中文档导出解码模板"
+          @click="openTemplateDialog"><Download :size="12" /> 导出要素模板</button>
       </div>
     </header>
 
@@ -836,10 +920,10 @@ onBeforeUnmount(() => {
 
         <section class="card">
           <div class="card-head">
-            <div><h3>前后不匹配</h3><span class="role-line">当前文档内人员字段与案件要素逐项核对</span></div>
+            <div><h3>前后不匹配</h3><span class="role-line">仅核对人员与标的总额</span></div>
             <span class="count-badge" :class="{ warn: conflicts.length }">{{ conflicts.length }} 处</span>
           </div>
-          <div v-if="!conflicts.length" class="check-ok"><CheckCircle2 :size="24" /><b>未发现前后不匹配</b><span>同一人员与同一文书内的要素取值均一致</span></div>
+          <div v-if="!conflicts.length" class="check-ok"><CheckCircle2 :size="24" /><b>未发现前后不匹配</b><span>人员与标的总额取值均一致</span></div>
           <div v-else class="conflict-list">
             <article v-for="(c, i) in conflicts" :key="`${c.scope}-${c.subject}-${c.field}-${i}`" class="conflict-row">
               <div class="conflict-head" :class="{ clickable: c.scope === 'person' }"
@@ -853,7 +937,7 @@ onBeforeUnmount(() => {
               <div v-for="(v, vi) in c.values" :key="vi" class="value-row">
                 <span class="value-badge">值 {{ vi + 1 }}</span>
                 <b class="value-text">{{ v.value }}</b>
-                <button v-for="w in whereList(v.where)" :key="w" class="where-link" title="定位到原文，可逐个跳转"
+                <button v-for="w in whereList(v.where)" :key="w" class="where-link"
                   @click.stop="locateWhere(v.where, c.subject, `${c.subject} · ${v.value}`, w)"><MapPin :size="10" /> {{ w }}</button>
                 <button v-if="c.scope === 'person'" class="adopt-btn" title="用这个取值统一替换原文中的其他取值"
                   @click.stop="adoptValue(c.subject, c.field, v.value)"><Replace :size="10" /> 采用并替换</button>
@@ -916,15 +1000,16 @@ onBeforeUnmount(() => {
         </section>
 
         <section v-if="activeResult.facts.length" class="card">
-          <div class="card-head"><div><h3>案件要素</h3><span class="role-line">当前文档的要素，点击取值定位原文；不同文书之间不比对</span></div>
+          <div class="card-head"><div><h3>案件要素</h3><span class="role-line">固定要素可点击定位原文；长文本章节整段展示，不同文书之间不比对</span></div>
             <Layers3 :size="15" class="muted-icon" /></div>
           <div class="fact-list">
             <div v-for="f in activeResult.facts" :key="f.key" class="fact-row">
               <span class="fact-label">{{ f.label }}</span>
-              <div class="fact-groups">
+              <div v-if="f.noLocate" class="fact-fulltext">{{ f.values.map((v) => v.value).join('\n') }}</div>
+              <div v-else class="fact-groups">
                 <div v-for="g in factGroups(f)" :key="g.doc" class="fact-group" :class="{ conflict: g.conflict }">
                   <span class="fact-doc">{{ shortDoc(g.doc) }}</span>
-                  <button v-for="(v, vi) in g.values" :key="vi" class="fact-value" title="定位到原文，可逐个跳转"
+                  <button v-for="(v, vi) in g.values" :key="vi" class="fact-value"
                     @click="locateWhere(v.where, '案件信息', `${f.label} · ${v.value}`, whereInDoc(v, g.doc))">
                     {{ v.value }}
                   </button>
@@ -975,27 +1060,60 @@ onBeforeUnmount(() => {
     <div class="side-search"><Search :size="13" /><input v-model="query" placeholder="搜索姓名 / 身份 / 文档" /></div>
     <div class="people-scroll">
       <div class="person-list">
-        <button v-for="p in persons" :key="p.id" class="person-item" :class="{ active: p.id === selectedPerson?.id }"
-          @click="selectPerson(p)">
-          <span class="person-avatar">{{ p.name.slice(0, 1) }}</span>
-          <span class="person-copy">
-            <b>{{ p.name }}</b>
-            <small>{{ p.roles.join(' / ') }}</small>
-            <small class="doc-line">{{ p.documents.map(shortDoc).join('、') }}</small>
-          </span>
-          <span class="person-count">×{{ p.occurrences }}</span>
-        </button>
+        <div v-for="p in persons" :key="p.id" class="person-card" :class="{ expanded: expandedPersonId === p.id }">
+          <button class="person-item" :class="{ active: p.id === selectedPerson?.id }"
+            :aria-expanded="expandedPersonId === p.id" @click="togglePerson(p)">
+            <span class="person-avatar">{{ p.name.slice(0, 1) }}</span>
+            <span class="person-copy">
+              <b>{{ p.name }}</b>
+              <small>{{ p.roles.join(' / ') }}</small>
+              <small class="doc-line">{{ p.documents.map(shortDoc).join('、') }}</small>
+            </span>
+            <span class="person-count">×{{ p.occurrences }}</span>
+            <ChevronDown v-if="expandedPersonId === p.id" :size="13" class="person-chevron" />
+            <ChevronRight v-else :size="13" class="person-chevron" />
+          </button>
+          <div v-if="expandedPersonId === p.id" class="person-detail">
+            <div class="pd-meta">
+              <span>身份：{{ p.roles.join(' / ') || '—' }}</span>
+              <span>出现 {{ p.occurrences }} 次</span>
+            </div>
+            <div v-if="personFieldList(p).length" class="pd-fields">
+              <div v-for="f in personFieldList(p)" :key="f.key" class="pd-row" :class="{ conflict: f.conflict }">
+                <span class="pd-label">{{ f.label }}</span>
+                <span class="pd-values">
+                  <button v-for="(v, vi) in f.values" :key="vi" class="pd-value"
+                    :title="`${f.label}：${v.value}\n${v.where.join('\n')}`"
+                    @click.stop="locateWhere(v.where, p.name, `${p.name} · ${f.label}`, v.where[0])">{{ v.value }}</button>
+                </span>
+              </div>
+            </div>
+            <div v-else class="pd-empty">未提取到该人员的详细字段</div>
+            <div class="pd-docs">来源文档：{{ p.documents.map(shortDoc).join('、') || '—' }}</div>
+          </div>
+        </div>
         <div v-if="sources.length && !persons.length" class="side-empty">没有匹配的人员</div>
       </div>
       <div v-if="sources.length && !selectedPerson" class="small-empty">选择一位人员，在中栏查看详情</div>
     </div>
   </aside>
 
-  <div v-if="busy" class="busy-mask"><span>{{ busy }}</span></div>
+  <div v-if="busy" class="busy-mask">
+    <div class="busy-card">
+      <LoaderCircle :size="26" class="spin busy-spin" />
+      <div class="busy-title">{{ busy }}</div>
+      <div v-if="busyFile" class="busy-file" :title="busyFile">{{ busyFile }}</div>
+      <div class="busy-track"><span :style="{ width: busyPercent + '%' }"></span></div>
+      <div class="busy-meta">
+        <span>{{ busyStep || '准备中…' }}</span>
+        <span>{{ busyPercent }}%</span>
+      </div>
+    </div>
+  </div>
   <div v-if="notice" class="toast" :class="notice.kind">{{ notice.text }}</div>
 
   <!-- 要素模板填写：固定信息可保存复用，协议条款每次填写 -->
-  <div v-if="templateOpen" class="tpl-mask" @click.self="closeTemplateDialog">
+  <div v-if="templateOpen" class="tpl-mask">
     <div class="tpl-dialog">
       <header class="tpl-head">
         <div class="tpl-title">填写解码模板</div>
@@ -1013,11 +1131,13 @@ onBeforeUnmount(() => {
           </div>
         </section>
         <section class="tpl-section">
-          <div class="tpl-sec-head"><strong>调解条款</strong><span>每次导出重新输入，输入框内提示内容 / 格式</span></div>
+          <div class="tpl-sec-head"><strong>调解条款</strong><span>每次导出重新输入，输入框内提示内容 / 格式</span>
+            <button class="tpl-autofill" title="按执行时间与分期重新推算还款期限/首期时间/尾期时间" @click="autoFillDates(true)">按分期自动填入</button>
+          </div>
           <div class="tpl-grid">
             <label v-for="f in TEMPLATE_INPUT_FIELDS" :key="f.key" class="tpl-field" :class="{ wide: f.key === 'agreement' || f.key === 'installments' }">
               <span class="tpl-label">{{ f.label }}</span>
-              <input v-model="templateFill[f.key]" class="tpl-input" :placeholder="f.hint" />
+              <input v-model="templateFill[f.key]" class="tpl-input" :placeholder="f.hint" @input="markDateTouched(f.key)" />
               <small class="tpl-hint">{{ f.hint }}</small>
             </label>
           </div>
@@ -1049,7 +1169,9 @@ onBeforeUnmount(() => {
 .main-topbar { flex: none; height: 44px; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 14px; background: var(--panel); border-bottom: 1px solid var(--border); }
 .tb-left { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--accent); }
 .tb-title { font-size: 13px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tb-right { display: flex; align-items: center; gap: 12px; min-width: 0; }
 .tb-stats { display: flex; align-items: center; justify-content: flex-end; gap: 12px; min-width: 0; overflow: hidden; font-size: 11px; color: var(--muted); }
+.tb-export { flex: none; }
 .tb-stats b { color: var(--text); font-weight: 600; }
 .tb-stats span { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; flex: none; }
 .tb-stats .warn { color: var(--amber); }
@@ -1184,6 +1306,7 @@ onBeforeUnmount(() => {
 .fact-group.conflict { background: #fff7ed; border-color: #f5d9ae; }
 .fact-doc { flex: none; padding: 1px 6px; border-radius: 4px; background: #fff; border: 1px solid var(--border); color: var(--accent); font-size: 10px; }
 .fact-value { padding: 1px 5px; border-radius: 4px; color: var(--text); font-size: 11px; font-weight: 600; }
+.fact-fulltext { flex: 1; min-width: 0; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel-alt); color: var(--text); font-size: 11px; line-height: 1.7; white-space: pre-wrap; word-break: break-word; }
 .fact-flag { font-size: 10px; color: var(--amber); }
 
 .side-search { flex: none; display: flex; align-items: center; gap: 6px; margin: 8px 8px; padding: 0 8px; border: 1px solid var(--border); border-radius: 7px; color: var(--muted); background: var(--panel-alt); overflow: hidden; }
@@ -1200,6 +1323,24 @@ onBeforeUnmount(() => {
 .person-copy small { font-size: 10px; color: var(--muted); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .person-copy .doc-line { color: var(--accent); }
 .person-count { flex: none; font-size: 10px; color: var(--muted); }
+.person-card { margin-bottom: 4px; border: 1px solid transparent; border-radius: 7px; overflow: hidden; }
+.person-card.expanded { border-color: #cfe2ee; background: var(--panel-alt); }
+.person-card .person-item { margin-bottom: 0; border-radius: 7px; }
+.person-card.expanded .person-item { background: var(--accent-soft); }
+.person-chevron { flex: none; color: var(--muted); }
+.person-card.expanded .person-chevron { color: var(--accent); }
+.person-detail { padding: 6px 8px 8px 10px; border-top: 1px dashed var(--border); display: grid; gap: 5px; }
+.pd-meta { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 10px; color: var(--muted); }
+.pd-fields { display: grid; gap: 4px; }
+.pd-row { display: grid; grid-template-columns: 58px minmax(0, 1fr); gap: 6px; align-items: start; }
+.pd-label { font-size: 10px; color: var(--muted); line-height: 1.6; }
+.pd-values { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; }
+.pd-value { max-width: 100%; padding: 1px 6px; border: 1px solid var(--border); border-radius: 4px; background: #fff; color: var(--text); font-size: 10px; line-height: 1.6; text-align: left; word-break: break-all; cursor: pointer; }
+.pd-value:hover { color: var(--accent); border-color: #cfe2ee; }
+.pd-row.conflict .pd-label { color: var(--amber); }
+.pd-row.conflict .pd-value { border-color: #f5d9ae; background: #fff7ed; color: #8a5300; }
+.pd-empty { font-size: 10px; color: var(--muted); }
+.pd-docs { font-size: 10px; color: var(--muted); line-height: 1.5; word-break: break-all; }
 
 /* 冲突取值一键采用 */
 .adopt-btn { display: inline-flex; align-items: center; gap: 3px; margin-left: auto; padding: 2px 7px; border: 1px solid #cfe2ee; border-radius: 5px; background: #fff; color: var(--accent); font-size: 10px; cursor: pointer; }
@@ -1246,7 +1387,15 @@ onBeforeUnmount(() => {
   .vb-hint { display: none; }
 }
 
-.busy-mask { position: absolute; inset: 0; display: grid; place-items: center; background: rgba(238, 241, 246, .6); z-index: 20; font-size: 12px; color: var(--accent); }
+.busy-mask { position: absolute; inset: 0; display: grid; place-items: center; background: rgba(238, 241, 246, .72); backdrop-filter: blur(2px); z-index: 20; }
+.busy-card { width: min(300px, 82%); display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 22px 24px 18px; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 14px 36px rgba(15,23,42,.16); }
+.busy-spin { color: var(--accent); animation: ui-spin 1s linear infinite; }
+.busy-title { font-size: 13px; font-weight: 600; color: var(--text); }
+.busy-file { max-width: 100%; font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.busy-track { width: 100%; height: 5px; margin-top: 2px; border-radius: 999px; background: var(--bg); overflow: hidden; }
+.busy-track span { display: block; height: 100%; border-radius: 999px; background: var(--accent); transition: width .25s ease; }
+.busy-meta { width: 100%; display: flex; justify-content: space-between; font-size: 10px; color: var(--muted); font-variant-numeric: tabular-nums; }
+@keyframes ui-spin { to { transform: rotate(360deg); } }
 .toast { position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); z-index: 30; max-width: 70%; padding: 8px 14px; border-radius: 8px; box-shadow: 0 6px 20px rgba(15,23,42,.16); font-size: 11px; background: var(--text); color: #fff; }
 .toast.error { background: var(--red); }
 /* 要素模板填写面板 */
@@ -1261,6 +1410,8 @@ onBeforeUnmount(() => {
 .tpl-sec-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 8px; }
 .tpl-sec-head strong { font-size: 12px; color: var(--accent); }
 .tpl-sec-head span { font-size: 10px; color: var(--muted); }
+.tpl-autofill { margin-left: auto; height: 22px; padding: 0 8px; font-size: 10px; color: var(--accent); background: var(--panel); border: 1px solid var(--border); border-radius: 5px; cursor: pointer; white-space: nowrap; }
+.tpl-autofill:hover { background: var(--bg); }
 .tpl-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px; }
 .tpl-field { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .tpl-field.wide { grid-column: 1 / -1; }

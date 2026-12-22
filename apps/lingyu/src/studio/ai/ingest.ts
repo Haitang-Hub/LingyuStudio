@@ -1,9 +1,10 @@
 /**
  * 多格式文档 → 纯文本（供脱敏管道使用）。
  * docx/pdf 用 @lingyu/engine 解析；txt/md/csv 走 Rust 编码探测读文本；
- * 图片走本机 RapidOCR；xlsx 用 fflate 读 sharedStrings + sheet XML。
+ * 图片走本机 RapidOCR，无文本层的纯图片 PDF 逐页栅格化后同样走 OCR；
+ * xlsx 用 fflate 读 sharedStrings + sheet XML。
  */
-import { parseDocx, parsePdf, formatOf } from '@lingyu/engine'
+import { parseDocx, parsePdf, formatOf, pdfjs } from '@lingyu/engine'
 import { readBytes, readText, ocrRecognize, ocrAvailable } from '@lingyu/mask-core'
 import { unzipSync, strFromU8 } from 'fflate'
 import { isOoxml, legacyXlsToXlsx } from './xlsx'
@@ -64,7 +65,17 @@ async function ingestFromBytes(name: string, ext: string, bytes: Uint8Array): Pr
     return { name, format: ext, text: parsed.blocks.map((b) => b.text).filter(Boolean).join('\n') }
   }
   if (ext === 'pdf') {
-    const parsed = await parsePdf(bytes, (i) => `a-${i}`)
+    // pdfjs 会 detach 传入 buffer，parsePdf 与下面的 OCR 渲染各需一份副本
+    const parsed = await parsePdf(bytes.slice(), (i) => `a-${i}`)
+    const pageTexts = parsed.pages.map((p) => p.text ?? '')
+    const textFromLayer = pageTexts.filter(Boolean).join('\n').trim()
+    // 纯图片（扫描件）PDF 没有文本层：逐页栅格化后走本机 OCR，避免提取为空
+    if (!textFromLayer && (await ocrAvailable())) {
+      const ocrText = await ocrPdfBytes(bytes.slice())
+      if (ocrText.trim()) {
+        return { name, format: ext, text: ocrText, note: '图片型 PDF，已用本机 OCR 识别' }
+      }
+    }
     return { name, format: ext, text: parsed.blocks.map((b) => b.text).filter(Boolean).join('\n') }
   }
   if (IMAGE_EXT.has(ext)) {
@@ -85,6 +96,45 @@ async function ingestFromBytes(name: string, ext: string, bytes: Uint8Array): Pr
     return { name, format: ext, text: xlsxToText(isOoxml(bytes) ? bytes : legacyXlsToXlsx(bytes)) }
   }
   throw new Error(`暂不支持的格式：.${ext}`)
+}
+
+/**
+ * 图片型 PDF → 文本：逐页栅格化成 PNG → 本机 OCR。
+ * 只在文本层为空时调用；渲染分辨率与扫描页一致（长边约 2000px，兼顾清晰度与耗时）。
+ */
+async function ocrPdfBytes(bytes: Uint8Array): Promise<string> {
+  const doc = await pdfjs.getDocument({ data: bytes, isEvalSupported: false }).promise
+  const lines: string[] = []
+  try {
+    for (let n = 1; n <= doc.numPages; n++) {
+      try {
+        const page = await doc.getPage(n)
+        const vp1 = page.getViewport({ scale: 1 })
+        const scale = Math.min(2.4, 2000 / Math.max(1, vp1.width, vp1.height))
+        const viewport = page.getViewport({ scale })
+        const canvas = document.createElement('canvas')
+        canvas.width = Math.max(1, Math.ceil(viewport.width))
+        canvas.height = Math.max(1, Math.ceil(viewport.height))
+        const ctx = canvas.getContext('2d')
+        if (ctx) {
+          await page.render({ canvasContext: ctx, viewport }).promise
+          const b64 = canvas.toDataURL('image/png').split(',')[1] || ''
+          if (b64) {
+            const r = await ocrRecognize(b64)
+            for (const line of r.lines || []) {
+              if (line.text?.trim()) lines.push(line.text)
+            }
+          }
+        }
+        page.cleanup()
+      } catch {
+        // 单页渲染/OCR 失败不阻塞其余页，与扫描页行为一致
+      }
+    }
+  } finally {
+    await doc.destroy()
+  }
+  return lines.join('\n')
 }
 
 /** xlsx → 文本：sharedStrings + 各 sheet 的行文本 */
