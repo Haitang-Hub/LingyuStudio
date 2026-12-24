@@ -1,7 +1,7 @@
 {
   "name": "lingyu-workspace",
   "productName": "灵屿工作室",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "description": "灵屿工作室：本地文档工作台 + 灵动岛敏感信息屏蔽（Tauri 2 + Vue 3）",
   "private": true,
   "author": "Haitang-Hub",

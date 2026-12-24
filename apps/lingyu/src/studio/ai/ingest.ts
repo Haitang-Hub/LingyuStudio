@@ -98,6 +98,40 @@ async function ingestFromBytes(name: string, ext: string, bytes: Uint8Array): Pr
   throw new Error(`暂不支持的格式：.${ext}`)
 }
 
+type OcrBoxLine = {
+  text: string
+  box: { x1: number; y1: number; x2: number; y2: number }
+}
+
+/**
+ * RapidOCR 原始输出并非稳定的阅读顺序：表格左列标签可能排在右列取值之后
+ * （如「9350元」在「7.标的总额」前、「1.《借条》」在「18.证据清单」前）。
+ * 按识别框的垂直重叠聚成视觉行，行内按 x 从左到右输出，每条仍单独成行，
+ * 以保留角色标题独占一行的结构供要素抽取器识别。
+ */
+function orderOcrLines(lines: OcrBoxLine[]): OcrBoxLine[] {
+  if (lines.length < 2) return lines
+  const y1 = (l: OcrBoxLine) => l.box?.y1 ?? 0
+  const y2 = (l: OcrBoxLine) => l.box?.y2 ?? 0
+  const x1 = (l: OcrBoxLine) => l.box?.x1 ?? 0
+  const sorted = [...lines].sort((a, b) => y1(a) - y1(b) || x1(a) - x1(b))
+  const rows: Array<{ y1: number; y2: number; items: OcrBoxLine[] }> = []
+  for (const item of sorted) {
+    const row = rows[rows.length - 1]
+    // 以行内首条为锚，避免逐条扩张 y 范围把相邻多行串成一行
+    if (row) {
+      const h = Math.min(row.y2 - row.y1, y2(item) - y1(item))
+      const overlap = Math.min(row.y2, y2(item)) - Math.max(row.y1, y1(item))
+      if (h > 0 && overlap > h * 0.45) {
+        row.items.push(item)
+        continue
+      }
+    }
+    rows.push({ y1: y1(item), y2: y2(item), items: [item] })
+  }
+  return rows.flatMap((row) => row.items.sort((a, b) => x1(a) - x1(b)))
+}
+
 /**
  * 图片型 PDF → 文本：逐页栅格化成 PNG → 本机 OCR。
  * 只在文本层为空时调用；渲染分辨率与扫描页一致（长边约 2000px，兼顾清晰度与耗时）。
@@ -121,7 +155,7 @@ async function ocrPdfBytes(bytes: Uint8Array): Promise<string> {
           const b64 = canvas.toDataURL('image/png').split(',')[1] || ''
           if (b64) {
             const r = await ocrRecognize(b64)
-            for (const line of r.lines || []) {
+            for (const line of orderOcrLines(r.lines || [])) {
               if (line.text?.trim()) lines.push(line.text)
             }
           }

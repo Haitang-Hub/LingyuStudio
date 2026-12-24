@@ -25,6 +25,10 @@ const props = defineProps<{
   queueCollapsed?: boolean; toolsCollapsed?: boolean
   ctxWidth?: number; toolsWidth?: number
 }>()
+/** 导出要素模板成功后，可选择带着导出内容进入「制作」页生成文书 */
+const emit = defineEmits<{
+  (e: 'go-template', payload: { text: string; fileName: string }): void
+}>()
 
 interface SourceDoc {
   id: number
@@ -711,12 +715,15 @@ async function reextract(): Promise<void> {
 const TEMPLATE_STORE_KEY = 'lingyu-template-fill'
 const templateOpen = ref(false)
 const templateFill = ref<TemplateFill>(defaultTemplateFill())
+/** 导出成功后的引导步骤：记录已导出的内容，供用户选择是否进入「制作」页 */
+const exportDone = ref<{ fileName: string; docName: string; content: string } | null>(null)
 /** 三个还款日期字段被用户手动改过就不再自动覆盖；点「按分期自动填入」重置 */
 const dateTouched = reactive({ repayTerm: false, firstTime: false, lastTime: false })
 
 /** 打开面板：保存型取上次填入值（无则用默认值），输入型每次清空 */
 function openTemplateDialog(): void {
   if (!activeSource.value) { message('请先在左侧选择一份文档', 'error'); return }
+  exportDone.value = null
   const base = defaultTemplateFill()
   try {
     const raw = localStorage.getItem(TEMPLATE_STORE_KEY)
@@ -737,7 +744,10 @@ function openTemplateDialog(): void {
   templateOpen.value = true
 }
 
-function closeTemplateDialog(): void { templateOpen.value = false }
+function closeTemplateDialog(): void {
+  templateOpen.value = false
+  exportDone.value = null
+}
 
 /** 用户手改了还款日期就标记，后续改分期/执行时间不再覆盖 */
 function markDateTouched(key: keyof TemplateFill): void {
@@ -776,20 +786,33 @@ async function confirmTemplateExport(): Promise<void> {
   const docs = [{ name: doc.name, result: doc.result }]
   persistTemplateSaved()
   const content = buildUserInfoExport(docs, 'template', templateFill.value)
-  // 默认文件名沿用当前打开文档名（去扩展名）+「-解码」
-  const stem = doc.name.replace(/\.[^.\\/]+$/, '') || '解码'
+  // 默认文件名沿用当前打开文档名（去扩展名）+「-调解要素采集」
+  const stem = doc.name.replace(/\.[^.\\/]+$/, '') || '调解要素采集'
   const target = await save({
-    title: '保存解码模板', defaultPath: `${stem}-解码.txt`,
+    title: '保存调解要素采集文件', defaultPath: `${stem}-调解要素采集.txt`,
     filters: [{ name: 'TXT 文本', extensions: ['txt'] }],
   })
   if (!target) return
   try {
     await writeBytes(target, new TextEncoder().encode(content))
-    templateOpen.value = false
-    message(`已导出解码模板：${doc.name}`)
+    exportDone.value = {
+      fileName: target.split(/[\\/]/).pop() || `${stem}-调解要素采集.txt`,
+      docName: doc.name,
+      content,
+    }
+    message(`已导出调解要素采集文件：${doc.name}`)
   } catch (e) {
     message(`导出失败：${e instanceof Error ? e.message : String(e)}`, 'error')
   }
+}
+
+/** 导出成功后选择进入「制作」页：把刚导出的要素内容一并带过去自动填写 */
+function goTemplateFromExport(): void {
+  const done = exportDone.value
+  if (!done) return
+  emit('go-template', { text: done.content, fileName: done.fileName })
+  exportDone.value = null
+  templateOpen.value = false
 }
 
 /** 导出全部文档（CSV / TXT）；模板导出走中栏标题栏，只导出当前文档 */
@@ -879,7 +902,7 @@ onBeforeUnmount(() => {
           <span><b>{{ persons.length }}</b> 人</span>
           <span><b>{{ activeResult.deduped }}</b> 重复合并</span>
         </div>
-        <button class="mini-btn tb-export" :disabled="!activeSource" title="按当前选中文档导出解码模板"
+        <button class="mini-btn tb-export" :disabled="!activeSource" title="按当前选中文档导出调解要素采集文件"
           @click="openTemplateDialog"><Download :size="12" /> 导出要素模板</button>
       </div>
     </header>
@@ -1116,10 +1139,10 @@ onBeforeUnmount(() => {
   <div v-if="templateOpen" class="tpl-mask">
     <div class="tpl-dialog">
       <header class="tpl-head">
-        <div class="tpl-title">填写解码模板</div>
+        <div class="tpl-title">{{ exportDone ? '导出完成' : '填写调解要素采集模板' }}</div>
         <button class="tpl-close" title="关闭" @click="closeTemplateDialog"><X :size="15" /></button>
       </header>
-      <div class="tpl-body">
+      <div v-if="!exportDone" class="tpl-body">
         <section class="tpl-section">
           <div class="tpl-sec-head"><strong>固定信息</strong><span>填入后保存，下次自动带出；年份恒为当前年份</span></div>
           <div class="tpl-grid">
@@ -1143,10 +1166,23 @@ onBeforeUnmount(() => {
           </div>
         </section>
       </div>
+      <div v-else class="tpl-body tpl-done">
+        <div class="tpl-done-icon"><CheckCircle2 :size="30" /></div>
+        <strong class="tpl-done-title">已导出调解要素采集文件</strong>
+        <span class="tpl-done-file" :title="exportDone.fileName">{{ exportDone.fileName }}</span>
+        <p class="tpl-done-desc">已按「{{ exportDone.docName }}」生成要素采集模板。是否进入「制作」页，自动带入这份要素并继续生成 Word 文书？</p>
+      </div>
       <footer class="tpl-foot">
-        <span class="tpl-note">固定信息会保存到本机；协议条款仅用于本次导出</span>
-        <button class="tpl-btn" @click="closeTemplateDialog">取消</button>
-        <button class="tpl-btn primary" @click="confirmTemplateExport">保存并导出解码.txt</button>
+        <template v-if="!exportDone">
+          <span class="tpl-note">固定信息会保存到本机；协议条款仅用于本次导出</span>
+          <button class="tpl-btn" @click="closeTemplateDialog">取消</button>
+          <button class="tpl-btn primary" @click="confirmTemplateExport">保存并导出调解要素采集.txt</button>
+        </template>
+        <template v-else>
+          <span class="tpl-note">进入制作页后将自动填写当事人与案件要素，可直接下载普通版 / 屏蔽版文书</span>
+          <button class="tpl-btn" @click="closeTemplateDialog">暂不，留在提取页</button>
+          <button class="tpl-btn primary" @click="goTemplateFromExport">进入制作 →</button>
+        </template>
       </footer>
     </div>
   </div>
@@ -1426,4 +1462,10 @@ onBeforeUnmount(() => {
 .tpl-btn:hover { background: var(--bg); }
 .tpl-btn.primary { color: #fff; background: var(--accent); border-color: var(--accent); }
 .tpl-btn.primary:hover { filter: brightness(1.06); }
+.tpl-done { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 26px 24px 24px; text-align: center; }
+.tpl-done-icon { width: 52px; height: 52px; display: grid; place-items: center; border-radius: 50%; background: #eef8f2; color: var(--green); }
+.tpl-done-title { font-size: 14px; font-weight: 600; color: var(--text); }
+.tpl-done-file { max-width: 100%; padding: 3px 10px; border-radius: 999px; background: var(--bg); color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tpl-done-desc { max-width: 460px; margin: 4px 0 0; font-size: 12px; line-height: 1.7; color: var(--muted); }
+.tpl-foot .tpl-btn.primary { white-space: nowrap; }
 </style>

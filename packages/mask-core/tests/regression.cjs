@@ -268,12 +268,68 @@ for (const label of removedLabels) {
   assert.equal(sampleResult.facts.some((f) => f.label === label), false, `抽取结果不应再含 ${label}`);
 }
 assert.equal(sampleResult.facts.some((f) => f.key === 'claimAmount'), true, '标的总额仍应保留');
-for (const format of ['csv', 'txt', 'template']) {
+for (const format of ['csv', 'txt']) {
   const out = buildUserInfoExport([{ name: '测试文档', result: sampleResult }], format);
   for (const label of removedLabels) {
     assert.equal(out.includes(label), false, `${format} 导出不应含 ${label}`);
   }
 }
+// 调解要素采集模板按空白槽位列出部分可留空字段，但不得带入已停止抽取的值
+const tplSample = buildUserInfoExport([{ name: '测试文档', result: sampleResult }], 'template');
+for (const label of removedLabels) {
+  const line = tplSample.split('\r\n').find((l) => l.startsWith(`${label}：`));
+  assert.equal(line, line ? `${label}：` : undefined, `template 导出不应写入 ${label} 的抽取值`);
+}
+
+// 解码模板与《调解要素采集.txt》槽位一致；未填写的人员整块不导出，法人与代理人同段不插空行
+const fv0 = (value) => ({ value, where: [] });
+const tplResult = {
+  persons: [
+    { id: 'p1', name: '黄子涛', roles: ['原告'], occurrences: 1, where: [], documents: [],
+      fields: { sex: [fv0('男')], nation: [fv0('汉族')], birth: [fv0('2000年12月10日')],
+        address: [fv0('甲地址')], id: [fv0('341225200012100542')], phone: [fv0('127045210150')],
+        deliveryAddress: [fv0('甲地址')], recipient: [fv0('黄子涛')], deliveryPhone: [fv0('127045210150')] } },
+    { id: 'p2', name: '白芷', roles: ['经营者'], occurrences: 1, where: [], documents: [],
+      fields: { sex: [fv0('女')], nation: [fv0('汉族')], birth: [fv0('1989年2月9日')],
+        address: [fv0('乙地址')], id: [fv0('34122519890209114X')], phone: [fv0('13542021429')] } },
+    { id: 'p3', name: '李家和', roles: ['被告'], occurrences: 1, where: [], documents: [],
+      fields: { phone: [fv0('13845121002')] } },
+  ],
+  facts: [
+    { key: 'caseType', label: '案由', values: [fv0('买卖合同纠纷')] },
+    { key: 'claimAmount', label: '标的总额', values: [fv0('31224')] },
+    { key: 'evidence', label: '证据清单', values: [fv0('1.《借条》')] },
+    { key: 'statement', label: '事实和理由', values: [fv0('（详见起诉状）')] },
+    { key: 'claimBasis', label: '诉讼请求和依据', values: [fv0('（详见起诉状）')] },
+  ],
+  conflicts: [], recordCount: 3, deduped: 0,
+};
+const tpl = buildUserInfoExport([{ name: '示例', result: tplResult }], 'template', {
+  org1: '机构一', org2: '机构二', org3: '机构三', org4: '机构四',
+  caseNo: '(2026)调00000000号', year: '2026', location: '调解室',
+  mediator: '张小凡', recorder: '李飞', mediationFee: '290',
+});
+assert.equal(tpl.includes('\uFEFF'), false, '调解要素采集模板不带 BOM');
+assert.equal(tpl.endsWith('\r\n'), false, '调解要素采集模板末尾无多余空行');
+assert.equal(tpl.includes('申请人2姓名'), false, '未填写的申请人2不应导出');
+assert.equal(tpl.includes('申请人3姓名'), false, '未填写的申请人3不应导出');
+assert.deepEqual(
+  tpl.split('\r\n').map((line) => line.split('：')[0]),
+  [
+    '机构1名称', '机构2名称', '机构3名称', '机构4名称', '案号', '案由', '年份', '地点', '调解员', '记录员', '',
+    '申请人1姓名', '申请人1性别', '申请人1民族', '申请人1出生', '申请人1地址',
+    '申请人1身份证', '申请人1手机号', '申请人1送达地址', '申请人1收件人', '申请人1送达电话', '',
+    '经营者1姓名', '经营者1性别', '经营者1民族', '经营者1出生', '经营者1地址',
+    '经营者1身份证', '经营者1手机号', '',
+    '被申请人1姓名', '被申请人1性别', '被申请人1民族', '被申请人1出生', '被申请人1地址',
+    '被申请人1身份证', '被申请人1手机号', '被申请人1送达地址', '被申请人1收件人', '被申请人1送达电话', '',
+    '标的总额', '时间节点', '执行时间', '分期', '首期', '尾期', '每期还款', '每月还款日',
+    '还款期限', '首期时间', '尾期时间', '调解费', '',
+    '【从起诉状中获取（部分可留空）】', '原告与被告关系', '交付方式', '催要经过',
+    '证据清单', '事实和理由', '诉讼请求和依据', '利息计算方式', '达成意见', '其他',
+  ],
+  '调解要素采集模板字段标签与顺序应与《调解要素采集.txt》一致，并跳过空人员槽位',
+);
 
 // 要素式起诉状的「诉讼请求和依据 / 事实和理由」应整理成连贯段落，而非表单逐行罗列。
 const saleComplaint = [
@@ -380,5 +436,57 @@ const roleByName = Object.fromEntries(pdfOrderRes.persons.map((p) => [p.name, p.
 assert.ok(/原告/.test(roleByName['广亮'] || ''), '广亮应识别为原告');
 assert.ok(/委托诉讼代理人|律师/.test(roleByName['张军'] || ''), '张军应识别为代理人');
 assert.ok(/被告/.test(roleByName['李小龙'] || ''), '李小龙应识别为被告');
+
+// 纯图片 PDF 的 OCR 文本：按视觉行排序后，右列字段仍会跨多行，
+// 左列标签残片（「页)」等）与落款碎片（「2026年叁月」「日」）会夹进叙述章节。
+const ocrComplaint = [
+  '民事起诉状',
+  '(民间借贷纠纷)',
+  '当事人信息',
+  '姓名：广亮性别：男女口',
+  '原告(自然人)',
+  '姓名：张军',
+  '委托诉讼代理人',
+  '姓名：李小龙性别：男女口',
+  '被告(自然人)',
+  '诉讼请求和依据',
+  '1.本金',
+  '截至2026年10月8日止，尚欠本金9000元（依法判令被告向原告偿还借款',
+  '本金9000元）；',
+  '2.利息',
+  '截至2026年10月8日止，欠利息350元；计算方式：自借款之日起，按照',
+  '全国银行间同业拆借中心公布的一年期贷款市场报价利率的四倍计算至款清',
+  '之日止',
+  '6.其他请求',
+  '本案一切诉讼费用由被告承担',
+  '7.标的总额',
+  '9350元',
+  '8.请求依据',
+  '合同约定：被告出具借条、收条各一份，向原告借款9000元，借款期限2026',
+  '年6月13日至2026年9月12日，约定月利率2%；',
+  '法律规定：《中华人民共和国民法典》第六百六十七条、第六百七十四条、',
+  '第六百七十六条；《最高人民法院关于审理民间借贷案件适用法律若干问题',
+  '的规定》第二十五条。',
+  '约定管辖和诉讼保全',
+  '事实和理由',
+  '17.其他需要说明的内容（可另附',
+  '2026年6月13日，被告向原告借款9000元。被告出具借条一份、收条',
+  '页)',
+  '一份，双方约定借款期限为2026年6月13日至2026年9月12日，利息为',
+  '月息2%。',
+  '18.证据清单（可另附页）',
+  '1.．《借条》一份；2《收条》一份；。',
+  '具状人：',
+  '2026年叁月',
+  '日',
+].join('\n');
+const ocrRes = extractUserInfo(ocrComplaint, '图片PDF');
+const ocrClaim = ocrRes.facts.find((f) => f.key === 'claimBasis')?.values[0]?.value || '';
+const ocrState = ocrRes.facts.find((f) => f.key === 'statement')?.values[0]?.value || '';
+const ocrEvidence = ocrRes.facts.find((f) => f.key === 'evidence')?.values[0]?.value || '';
+assert.ok(/借期自2026年6月13日至2026年9月12日，约定月利率2%/.test(ocrClaim), 'OCR 跨行合同约定应完整拼回');
+assert.ok(/第六百七十六条及《最高人民法院关于审理民间借贷案件适用法律若干问题的规定》第二十五条/.test(ocrClaim), 'OCR 跨行法条应完整拼回');
+assert.ok(/借条、收条各一份/.test(ocrState) && !/页\)/.test(ocrState), 'OCR 事实段不应在句中截断或混入左列标签残片');
+assert.ok(/《借条》一份/.test(ocrEvidence) && !/2026年叁月|^日$/.test(ocrEvidence), 'OCR 证据清单应取到证据正文且不含落款碎片');
 
 console.log('mask-core regression: ALL PASS');

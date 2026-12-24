@@ -890,17 +890,27 @@ const processTolerance = ref(30)
 const processMode = ref<'bw' | 'gray'>('bw')
 /** 黑白模式：局部自适应阈值的偏移量 C（越大 → 判黑越严格 → 字越细） */
 const processThreshold = ref(14)
-const processApplyAll = ref(false)
+/** 弹窗内勾选的、要套用同样参数的图片页 id（默认来自主列表的选中项） */
+const processTargetIds = ref<string[]>([])
 const processCanvasRef = ref<HTMLCanvasElement | null>(null)
 /** 预览用的缩小底图（含 2d 上下文），处理都从它出发，换控制项时秒级刷新 */
 let processBase: { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } | null = null
 let processTimer: number | undefined
 
-const readyImageCount = computed(() =>
-  items.value.filter((item) => item.kind === 'image' && item.status === 'ready' && item.srcBytes).length,
+const processReadyImages = computed(() =>
+  items.value.filter((item) => item.kind === 'image' && item.status === 'ready' && item.srcBytes),
 )
+const readyImageCount = computed(() => processReadyImages.value.length)
 const enhancedCount = computed(() => items.value.filter((item) => item.enhanced).length)
 const processTarget = computed(() => items.value.find((item) => item.id === processTargetId.value) ?? null)
+/** 弹窗内勾选的图片页（应用范围） */
+const processCheckedImages = computed(() => {
+  const ids = new Set(processTargetIds.value)
+  return processReadyImages.value.filter((item) => ids.has(item.id))
+})
+const allProcessChecked = computed(() =>
+  processReadyImages.value.length > 0 && processCheckedImages.value.length === processReadyImages.value.length,
+)
 /** 选中的、可处理的图片数 */
 const selectedReadyCount = computed(() =>
   items.value.filter((item) => item.kind === 'image' && item.selected && item.status === 'ready' && item.srcBytes).length,
@@ -1106,18 +1116,46 @@ function sampleBorderColors(img: HTMLImageElement): string[] {
   return clusterBorderColors(ctx.getImageData(0, 0, w, h).data, w, h)
 }
 
-/** 打开处理面板：优先用选中的图片，否则第一张就绪图片；打开即自动取样背景色 */
+/** 打开处理面板：默认勾选主列表中选中的图片（无选中则勾选第一张），打开即自动取样背景色 */
 function openProcess(): void {
-  const pool = items.value.filter((item) => item.kind === 'image' && item.status === 'ready' && item.srcBytes)
-  const target = pool.find((item) => item.selected) ?? pool[0]
-  if (!target) return
-  processTargetId.value = target.id
+  const pool = processReadyImages.value
+  if (!pool.length) return
+  const checked = pool.filter((item) => item.selected)
+  const initial = checked.length ? checked : [pool[0]]
+  processTargetIds.value = initial.map((item) => item.id)
+  processTargetId.value = initial[0].id
   processTolerance.value = 30
   processMode.value = 'bw'
   processThreshold.value = 14
-  processApplyAll.value = false
   processModal.value = true
   void buildProcessBase()
+}
+
+/** 切换弹窗内某张图片的勾选状态 */
+function toggleProcessTarget(id: string): void {
+  processTargetIds.value = processTargetIds.value.includes(id)
+    ? processTargetIds.value.filter((x) => x !== id)
+    : [...processTargetIds.value, id]
+}
+
+/** 切换左侧预览图：同时把该页纳入应用范围，并按新预览页重新自动取样 */
+function switchProcessTarget(id: string): void {
+  if (!processTargetIds.value.includes(id)) processTargetIds.value = [...processTargetIds.value, id]
+  if (processTargetId.value === id) return
+  processTargetId.value = id
+  void buildProcessBase()
+}
+
+function selectAllProcessTargets(): void {
+  processTargetIds.value = processReadyImages.value.map((item) => item.id)
+}
+
+function clearProcessTargets(): void {
+  processTargetIds.value = []
+}
+
+function selectOnlyProcessTarget(): void {
+  processTargetIds.value = processTargetId.value ? [processTargetId.value] : []
 }
 
 async function buildProcessBase(): Promise<void> {
@@ -1222,16 +1260,13 @@ async function applyEnhanceToItem(item: PageItem, settings: EnhanceSettings): Pr
 }
 
 async function applyProcess(): Promise<void> {
-  const target = processTarget.value
-  if (!target || processBusy.value) return
+  const list = processCheckedImages.value
+  if (!list.length || processBusy.value) return
   processBusy.value = true
   try {
     const settings = processSettings()
-    const list = processApplyAll.value
-      ? items.value.filter((item) => item.kind === 'image' && item.status === 'ready' && item.srcBytes)
-      : [target]
     for (const item of list) await applyEnhanceToItem(item, settings)
-    showNotice(list.length > 1 ? `已处理 ${list.length} 张图片` : `已处理「${target.name}」`)
+    showNotice(list.length > 1 ? `已处理 ${list.length} 张所选图片` : `已处理「${list[0].name}」`)
     processModal.value = false
   } catch (error) {
     showNotice(`处理失败：${error instanceof Error ? error.message : String(error)}`, 'error')
@@ -2159,7 +2194,7 @@ defineExpose({
           <button @click="enhanceAllDefault" :disabled="!readyImageCount || processBusy"><Wand2 :size="12" /> 全部去背景</button>
           <button @click="restoreAll" :disabled="!enhancedCount || processBusy">全部还原</button>
         </div>
-        <p class="pt-hint">拍照 / 扫描件先处理再导出。「去背景」对选中图片精修，「全部去背景」逐张自动取样一键处理；取样色只滤彩色底，灰白纸底会自动跳过（黑白自适应阈值直接压白，文字最清晰）。</p>
+        <p class="pt-hint">拍照 / 扫描件先处理再导出。「去背景」默认勾选当前选中的图片，可在弹窗内勾选任意几张套用同样参数；「全部去背景」逐张自动取样一键处理；取样色只滤彩色底，灰白纸底会自动跳过（黑白自适应阈值直接压白，文字最清晰）。</p>
 
         <div class="pt-divider"></div>
 
@@ -2247,13 +2282,36 @@ defineExpose({
               <input v-model.number="processThreshold" type="range" min="6" max="60" step="2" />
             </label>
             <p class="pt-hint">取样色只用来滤彩色底（黄纸、绿底纹、深色拍照底）。灰白 / 中性灰纸底不需要取样——黑白模式的局部自适应阈值本身就能把灰底压纯白、文字压纯黑，且不会误伤笔画；自动取样遇到这类底色会自动跳过滤色。彩色底时可点左侧图补采（可多次吸取），调大容差滤得更宽。</p>
-            <label class="pt-process-all">
-              <input v-model="processApplyAll" type="checkbox" />
-              <span>用同样参数处理全部 {{ readyImageCount }} 张图片页</span>
-            </label>
+            <div class="pt-process-targets">
+              <div class="pt-process-label">应用范围（已选 {{ processCheckedImages.length }} / {{ readyImageCount }} 张）</div>
+              <div class="pt-process-target-ops">
+                <button type="button" @click="selectOnlyProcessTarget">仅当前预览页</button>
+                <button type="button" :disabled="allProcessChecked" @click="selectAllProcessTargets">全选</button>
+                <button type="button" :disabled="!processCheckedImages.length" @click="clearProcessTargets">清空</button>
+              </div>
+              <div class="pt-process-target-list">
+                <div
+                  v-for="item in processReadyImages"
+                  :key="item.id"
+                  class="pt-process-target"
+                  :class="{ on: processTargetIds.includes(item.id), preview: processTargetId === item.id }"
+                >
+                  <input
+                    type="checkbox"
+                    :checked="processTargetIds.includes(item.id)"
+                    @change="toggleProcessTarget(item.id)"
+                  />
+                  <button type="button" class="pt-process-target-main" :title="`预览 ${item.name}`" @click="switchProcessTarget(item.id)">
+                    <img v-if="item.url" :src="item.url" alt="" />
+                    <span class="pt-process-target-name"><i>第 {{ items.indexOf(item) + 1 }} 页{{ processTargetId === item.id ? ' · 预览中' : '' }}</i><b>{{ item.name }}</b></span>
+                  </button>
+                </div>
+              </div>
+              <p v-if="!processCheckedImages.length" class="pt-process-warn">请至少勾选一张图片页再点「应用」</p>
+            </div>
             <div class="pt-process-actions">
               <button @click="closeProcess">取消</button>
-              <button class="primary" :disabled="processBusy" @click="applyProcess">{{ processBusy ? '处理中…' : '应用' }}</button>
+              <button class="primary" :disabled="processBusy || !processCheckedImages.length" @click="applyProcess">{{ processBusy ? '处理中…' : `应用${processCheckedImages.length > 1 ? `（${processCheckedImages.length} 张）` : ''}` }}</button>
             </div>
           </div>
         </div>
@@ -2541,8 +2599,26 @@ defineExpose({
 .pt-process-samplerows button { height: 22px; padding: 0 9px; border: 1px solid var(--border); border-radius: 6px; background: #fff; color: var(--muted); font-size: 10px; cursor: pointer; }
 .pt-process-samplerows button:hover { color: var(--accent); border-color: var(--border-strong); background: var(--accent-soft); }
 .pt-process-samplerows button:last-child:hover { color: #b64f4b; border-color: #e2b7b3; background: #fdf3f2; }
-.pt-process-all { display: flex; align-items: center; gap: 6px; font-size: 11px; color: #475569; cursor: pointer; }
-.pt-process-all input { accent-color: var(--accent); }
+.pt-process-targets { display: flex; flex-direction: column; gap: 6px; margin-top: 2px; padding-top: 10px; border-top: 1px solid var(--border); }
+.pt-process-target-ops { display: flex; gap: 5px; }
+.pt-process-target-ops button {
+  height: 22px; padding: 0 8px; border: 1px solid var(--border); border-radius: 6px;
+  background: #fff; color: var(--muted); font-size: 10px; cursor: pointer;
+}
+.pt-process-target-ops button:hover:not(:disabled) { color: var(--accent); border-color: var(--border-strong); background: var(--accent-soft); }
+.pt-process-target-ops button:disabled { opacity: .45; cursor: default; }
+.pt-process-target-list { display: flex; flex-direction: column; gap: 4px; max-height: 150px; overflow-y: auto; padding-right: 2px; }
+.pt-process-target { display: flex; align-items: center; gap: 6px; height: 34px; padding: 0 6px; border: 1px solid var(--border); border-radius: 7px; background: #fff; }
+.pt-process-target.on { border-color: var(--border-strong); background: var(--accent-soft); }
+.pt-process-target.preview { border-color: var(--accent); }
+.pt-process-target input { flex: none; accent-color: var(--accent); cursor: pointer; }
+.pt-process-target-main { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; padding: 0; border: none; background: transparent; text-align: left; cursor: pointer; }
+.pt-process-target-main img { flex: none; width: 22px; height: 28px; object-fit: cover; border: 1px solid var(--border); border-radius: 2px; background: #fff; }
+.pt-process-target-name { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.pt-process-target-name i { font-style: normal; font-size: 9px; color: var(--muted); }
+.pt-process-target.preview .pt-process-target-name i { color: var(--accent); }
+.pt-process-target-name b { font-size: 10px; font-weight: 400; color: #475569; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pt-process-warn { margin: 0; font-size: 10px; color: #b64f4b; }
 .pt-process-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 2px; }
 .pt-process-actions button {
   height: 30px; border: 1px solid var(--border); border-radius: 7px; background: #fff;

@@ -27,6 +27,7 @@ import OcrScanView from './OcrScanView.vue'
 import IslandGuideView from './IslandGuideView.vue'
 import ExcelToolView from './ExcelToolView.vue'
 import UserInfoView from './UserInfoView.vue'
+import TemplateToolView from './TemplateToolView.vue'
 import AgentView from './AgentView.vue'
 import ReaderPane from './ReaderPane.vue'
 import {
@@ -134,13 +135,30 @@ const RELEASE_NOTES_V022 = [
   '',
   `完整记录：${REPO_URL}/releases/tag/v0.2.2`,
 ].join('\n')
+const RELEASE_NOTES_V026 = [
+  '灵屿工作室 v0.2.6 —— 新增「制作」页调解文书模板生成，调解要素采集格式规范化，PDF 去背景按页勾选，OCR 视觉行排序与跨行抽取修复。',
+  '',
+  '【新增】',
+  '· 主窗新增「制作」视图：内置「买卖合同 / 民间借贷」两份调解 Word 模板，导入《调解要素采集.txt》或拖入要素文件自动填充，支持主体类型（自然人 / 个体工商户 / 公司法人）、代理人归属、字段增删与完成度进度，一键下载普通版或脱敏屏蔽版文书',
+  '· 提取页导出调解要素采集文件后，可直接点「进入制作 →」把刚导出的要素自动带入制作页',
+  '',
+  '【体验优化】',
+  '· 调解要素采集文件默认名为「文档名-调解要素采集.txt」，字段与顺序按《调解要素采集.txt》槽位对齐：机构 1~4 置顶，未填写人员整块跳过，法人与代理人同段；补充信用代码、经营者完整字段与代理人归属',
+  '· PDF 工具「去背景」弹窗改为按页勾选应用范围（默认勾选当前选中图片，支持缩略图预览、仅当前 / 全选 / 清空），同一组参数一次套用多张图片页',
+  '',
+  '【修复】',
+  '· 图片型 PDF 本机 OCR 结果按识别框视觉行排序，避免表格左列标签排到右列取值之后',
+  '· OCR 跨行的「合同约定 / 法律规定 / 事实和理由」完整拼回，剔除左列标签残片与「年月日」落款碎片，证据清单不再被污染',
+  '',
+  `完整记录：${REPO_URL}/releases/tag/v0.2.6`,
+].join('\n')
 const RELEASE_NOTES_V025 = [
   '灵屿工作室 v0.2.5 —— OCR 与用户信息提取页体验优化，抽取与核对修复，图片型 PDF 支持本机 OCR，脱敏标签与目录同步修复。',
   '',
   '【体验优化】',
   '· OCR 扫描页载入 PDF 逐页显示进度（第 p / N 页），多文件载入显示进度遮罩',
   '· 用户信息提取页右栏人员卡片可点击展开字段详情（可定位原文），提取过程显示百分比进度',
-  '· 要素模板导出只导出当前选中文档（按钮移至中栏，默认文件名「文档名-解码.txt」）；调解条款按执行时间与分期自动推算还款日期',
+  '· 要素模板导出只导出当前选中文档（按钮移至中栏，默认文件名「文档名-调解要素采集.txt」）；调解条款按执行时间与分期自动推算还款日期',
   '',
   '【修复】',
   '· 「前后不匹配」只核对人员角色与标的总额；叙述章节整合为连贯段落；借款细项 / 利率 / 时间节点不再抽取',
@@ -178,6 +196,13 @@ const RELEASE_NOTES_V023 = [
   `完整记录：${REPO_URL}/releases/tag/v0.2.3`,
 ].join('\n')
 const FALLBACK_RELEASES: ReleaseItem[] = [
+  {
+    tag_name: 'v0.2.6',
+    name: '灵屿工作室 v0.2.6',
+    body: RELEASE_NOTES_V026,
+    published_at: '2026-12-24T14:05:00Z',
+    html_url: 'https://github.com/Haitang-Hub/LingyuStudio/releases/tag/v0.2.6',
+  },
   {
     tag_name: 'v0.2.5',
     name: '灵屿工作室 v0.2.5',
@@ -245,7 +270,7 @@ async function loadAppVersion() {
   try {
     appVersion.value = await getVersion()
   } catch {
-    appVersion.value = '0.2.5'
+    appVersion.value = '0.2.6'
   }
 }
 
@@ -419,6 +444,16 @@ const ocrScanRef = ref<InstanceType<typeof OcrScanView> | null>(null)
 const excelToolRef = ref<InstanceType<typeof ExcelToolView> | null>(null)
 /** 信息提取页实例：顶栏添加 / 重新提取 / 清空直接调用其暴露的方法 */
 const userInfoRef = ref<InstanceType<typeof UserInfoView> | null>(null)
+/** 通用模板页实例：顶栏上传、清空与下载调解要素采集文件 */
+const templateToolRef = ref<InstanceType<typeof TemplateToolView> | null>(null)
+/** 提取页导出要素模板后带入「制作」页的数据（token 每次递增，便于制作页识别新一次带入） */
+const templateSeed = ref<{ token: number; text: string; fileName: string } | null>(null)
+let templateSeedToken = 0
+/** 提取页导出要素模板后选择「进入制作」：把导出内容带入制作页并切换过去 */
+function openTemplateFromExtract(payload: { text: string; fileName: string }): void {
+  templateSeed.value = { token: ++templateSeedToken, text: payload.text, fileName: payload.fileName }
+  studio.setView('doc-template')
+}
 const readerScroll = ref<HTMLElement | null>(null)
 const readerZoom = ref(1)
 const searchQuery = ref('')
@@ -440,6 +475,9 @@ const downloadWrapRef = ref<HTMLElement | null>(null)
 /** 人员信息页导出菜单：CSV / TXT（全量导出）；要素模板按当前文档从页面中栏导出 */
 const userExportOpen = ref(false)
 const userExportWrapRef = ref<HTMLElement | null>(null)
+/** 通用模板页替换后文书下载菜单：普通版 / 屏蔽版 */
+const templateExportOpen = ref(false)
+const templateExportWrapRef = ref<HTMLElement | null>(null)
 
 /* ---------------- 原文件 / 修改后对比分栏 ---------------- */
 const compareOn = ref(false)
@@ -2648,6 +2686,7 @@ function onViewerKeydown(event: KeyboardEvent) {
     else if (searchOpen.value) { event.preventDefault(); closeSearch() }
     else if (downloadOpen.value) { event.preventDefault(); downloadOpen.value = false }
     else if (userExportOpen.value) { event.preventDefault(); userExportOpen.value = false }
+    else if (templateExportOpen.value) { event.preventDefault(); templateExportOpen.value = false }
     return
   }
   if (typing) return
@@ -2679,6 +2718,9 @@ function onGlobalPointerDown(event: PointerEvent) {
   if (userExportOpen.value && userExportWrapRef.value && !userExportWrapRef.value.contains(target)) {
     userExportOpen.value = false
   }
+  if (templateExportOpen.value && templateExportWrapRef.value && !templateExportWrapRef.value.contains(target)) {
+    templateExportOpen.value = false
+  }
 }
 
 function toggleDownload() {
@@ -2689,6 +2731,16 @@ function toggleDownload() {
 function toggleUserExport() {
   const next = !userExportOpen.value
   userExportOpen.value = next
+}
+
+function toggleTemplateExport() {
+  templateExportOpen.value = !templateExportOpen.value
+}
+
+async function downloadTemplateDocument(kind: 'plain' | 'masked') {
+  templateExportOpen.value = false
+  if (kind === 'plain') await templateToolRef.value?.downloadPlain()
+  else await templateToolRef.value?.downloadMasked()
 }
 
 async function exportUserInfo(format: 'csv' | 'txt') {
@@ -2833,6 +2885,23 @@ onMounted(() => {
           <button class="top-btn icon-only" :class="{ on: !toolsCollapsed }"
             @click="toolsCollapsed = !toolsCollapsed"><PanelRight :size="15" /></button>
         </template>
+        <template v-else-if="s.view === 'doc-template'">
+          <button class="top-btn" :disabled="!!templateToolRef?.busy" @click="templateToolRef?.openDataPicker()"><FilePlus2 :size="15" /> 上传</button>
+          <button class="top-btn" :disabled="!templateToolRef?.getItemCount() || !!templateToolRef?.busy" @click="templateToolRef?.clearFields()"><Trash2 :size="15" /> 清空</button>
+          <div ref="templateExportWrapRef" class="download-wrap">
+            <button class="top-btn" :disabled="!templateToolRef?.getItemCount() || !!templateToolRef?.busy" @click="toggleTemplateExport">
+              <Download :size="15" /> 下载 <ChevronDown :size="13" />
+            </button>
+            <div v-if="templateExportOpen" class="download-menu" @click.stop>
+              <button :disabled="!templateToolRef?.getItemCount() || !!templateToolRef?.busy" @click="downloadTemplateDocument('plain')">
+                <span>下载普通版</span><small>替换后 Word 文档</small>
+              </button>
+              <button :disabled="!templateToolRef?.getItemCount() || !!templateToolRef?.busy" @click="downloadTemplateDocument('masked')">
+                <span>下载屏蔽版</span><small>脱敏 Word 文档</small>
+              </button>
+            </div>
+          </div>
+        </template>
         <template v-else-if="s.view === 'agent'">
           <span class="view-hint">对话整理文档 · 上传先脱敏 · 产物本地还原</span>
           <span class="sep"></span>
@@ -2856,14 +2925,14 @@ onMounted(() => {
     </header>
 
     <div class="workbench-body"
-      :class="{ 'ctx-collapsed': contextCollapsed, 'tools-collapsed': toolsCollapsed, 'viewer-mode': s.view === 'viewer', 'tool-mode': s.view === 'pdf-tools', 'ocr-mode': s.view === 'ocr-scan', 'island-mode': s.view === 'island', 'about-mode': s.view === 'about', 'full-mode': s.view === 'excel-tool' || s.view === 'user-info' || s.view === 'agent', resizing: resizingPane }"
+      :class="{ 'ctx-collapsed': contextCollapsed, 'tools-collapsed': toolsCollapsed, 'viewer-mode': s.view === 'viewer', 'tool-mode': s.view === 'pdf-tools', 'ocr-mode': s.view === 'ocr-scan', 'island-mode': s.view === 'island', 'about-mode': s.view === 'about', 'full-mode': s.view === 'excel-tool' || s.view === 'user-info' || s.view === 'doc-template' || s.view === 'agent', resizing: resizingPane }"
       :style="{ '--ctx-w': contextCollapsed ? '0px' : `${ctxWidth}px`, '--tools-w': toolsCollapsed ? '0px' : `${toolsWidth}px` }">
       <!-- 浏览页左右栏、OCR 页左队列栏共用 ctx 宽度；三页右侧栏共用 tools 宽度 -->
       <div v-if="s.view !== 'about' && s.view !== 'island' && ((s.view === 'viewer' && !contextCollapsed) || ((s.view === 'ocr-scan' || s.view === 'excel-tool' || s.view === 'user-info' || s.view === 'agent') && !queueCollapsed))"
         class="pane-resizer resizer-ctx"
         :style="{ left: `calc(64px + ${ctxWidth}px - 4px)` }"
         @pointerdown="startResize('ctx', $event)"></div>
-      <div v-if="s.view !== 'about' && s.view !== 'island' && !toolsCollapsed" class="pane-resizer resizer-tools"
+      <div v-if="s.view !== 'about' && s.view !== 'island' && s.view !== 'doc-template' && !toolsCollapsed" class="pane-resizer resizer-tools"
         :style="{ right: `calc(${toolsWidth}px - 4px)` }"
         @pointerdown="startResize('tools', $event)"></div>
       <aside class="rail">
@@ -2874,6 +2943,10 @@ onMounted(() => {
         <button class="rail-btn" :class="{ active: s.view === 'user-info' }" @click="studio.setView('user-info')">
           <UserRoundSearch :size="18" />
           <small>提取</small>
+        </button>
+        <button class="rail-btn" :class="{ active: s.view === 'doc-template' }" @click="studio.setView('doc-template')">
+          <FileDown :size="18" />
+          <small>制作</small>
         </button>
         <button class="rail-btn" :class="{ active: s.view === 'pdf-tools' }" @click="studio.setView('pdf-tools')">
           <Layers :size="18" />
@@ -3389,7 +3462,9 @@ onMounted(() => {
           :ctx-width="ctxWidth" :tools-width="toolsWidth" />
         <UserInfoView v-else-if="s.view === 'user-info'" ref="userInfoRef"
           :queue-collapsed="queueCollapsed" :tools-collapsed="toolsCollapsed"
-          :ctx-width="ctxWidth" :tools-width="toolsWidth" />
+          :ctx-width="ctxWidth" :tools-width="toolsWidth"
+          @go-template="openTemplateFromExtract" />
+        <TemplateToolView v-else-if="s.view === 'doc-template'" ref="templateToolRef" :seed="templateSeed" />
         <AgentView v-else-if="s.view === 'agent'"
           :queue-collapsed="queueCollapsed" :tools-collapsed="toolsCollapsed"
           :ctx-width="ctxWidth" :tools-width="toolsWidth" />
